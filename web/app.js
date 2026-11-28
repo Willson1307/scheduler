@@ -540,6 +540,7 @@ function clearPrivateView() {
     ['resBox', '尚未执行消解。'],
     ['chatBox', '尚未提问。'],
     ['slotBox', '登录后可查询空位。'],
+    ['impBox', '登录后可批量导入。'],
   ];
   placeholders.forEach(function (pair) {
     const node = $(pair[0]);
@@ -548,6 +549,7 @@ function clearPrivateView() {
     node.appendChild(el('div', { cls: 'empty', text: pair[1] }));
   });
   if ($('slotSum')) setFoldState('slotSum', '尚未查询', '');
+  if ($('impSum')) setFoldState('impSum', '尚未导入', '');
   // rrr4vM：临时微调面板持有的是「上一个身份」的日程，401 后必须一起拆掉。
   // 它挂在 body 上，不在 placeholders 里，不显式关闭会留在屏幕上。
   closeExceptionPanel();
@@ -2396,6 +2398,13 @@ function bindEvents() {
   [$('slotFrom'), $('slotTo')].forEach(function (inp) {
     inp.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') querySlots(); });
   });
+  // 批量导入（POST /api/import/csv）：默认只预检，勾了「确认写入」才写库
+  if ($('impBtn')) $('impBtn').addEventListener('click', function () { runImport(); });
+  if ($('impFile')) {
+    $('impFile').addEventListener('change', function () {
+      showBanner($('impErr'), null);   // 换文件即清掉上一次的失败提示，避免张冠李戴
+    });
+  }
   // 新建日程（POST /api/schedules）。⛔ 建完不拦撞车，撞了让冲突列表显示
   const newBtn = $('newBtn');
   if (newBtn) newBtn.addEventListener('click', function () { openNewScheduleModal(); });
@@ -3546,6 +3555,123 @@ async function querySlots() {
   } finally {
     btn.disabled = false;
     btn.textContent = '查空位';
+  }
+}
+
+/* =============================================================================
+ * 10.8b 批量导入（POST /api/import/csv，2026-11-28 卡 import-ui）
+ * -----------------------------------------------------------------------------
+ * 为什么单独写一条请求、不套 apiPost：
+ *   ① apiPost 固定按 JSON 发送；而老师把 Excel 导出的 .csv 直接丢进来时，
+ *      要发的是**原始字节**——编码（UTF-8 / GB18030）必须由服务端判，
+ *      前端一旦先 decode 成字符串，GB18030 就再也救不回来。
+ *   ② 所以这里读 arrayBuffer 原样发，Content-Type: text/csv，dry_run 走 query。
+ *
+ * 🔴 三条硬约束：
+ *   1. **默认只预检**（?dry_run=true）。写库必须显式勾选，前端不替用户决定。
+ *   2. 后端 400 有**两种形状**都必须认：编码错是 {"error":"..."}，
+ *      行错是 {"ok":false,"errors":[{line,message}]}。少认一种的后果是
+ *      「导入失败」后面一片空白，或者丢行号 —— 行号必须逐条列出，一条不许吞。
+ *   3. 超 1MB 时服务端不读请求体直接断连（413 拿不到响应体），浏览器只给
+ *      一个 TypeError: Failed to fetch。必须翻译成「文件过大」，否则老师
+ *      看到「网络错误」，永远想不到是文件大小。
+ * ========================================================================== */
+
+/** 把后端两种错误形状统一成 [{line, message}]。 */
+function importErrorsOf(body, status) {
+  const list = (body && Array.isArray(body.errors)) ? body.errors : [];
+  if (list.length) return list;
+  const msg = extractMessage(body);
+  return [{ line: 0, message: msg || ('HTTP ' + status) }];
+}
+
+/** 成功结果面板：结论 + 冲突统计（advisory 原样透出，不许省）。 */
+function renderImportResult(body, dryRun) {
+  const box = $('impBox');
+  if (!box) return;
+  clear(box);
+  const n = (body && typeof body.imported === 'number') ? body.imported : 0;
+  const enc = (body && body.encoding) ? ('（编码 ' + body.encoding + '）') : '';
+  box.appendChild(el('p', {
+    cls: 'banner ok',
+    text: (dryRun ? '预检通过：将导入 ' + n + ' 条' : '导入完成：已写入 ' + n + ' 条') + enc + '。',
+  }));
+  const c = body && body.conflicts;
+  if (c && typeof c.count === 'number') {
+    box.appendChild(el('p', {
+      cls: 'note',
+      text: '导入后冲突 ' + c.count + ' 处（统计区间 ' + c.from + ' ~ ' + c.to + '）' +
+            (c.advisory ? '。' + c.advisory : ''),
+    }));
+  }
+  if (!dryRun) {
+    box.appendChild(el('p', { cls: 'note', text: '已写入服务端；切到「本周课表」可看到新导入的课。' }));
+  }
+}
+
+async function runImport() {
+  const btn = $('impBtn');
+  const errBox = $('impErr');
+  const box = $('impBox');
+  showBanner(errBox, null);
+
+  if (USE_MOCK) {
+    showBanner(errBox, '离线演示（mock）不支持导入：本功能需连真实服务。');
+    return;
+  }
+  const file = ($('impFile') && $('impFile').files) ? $('impFile').files[0] : null;
+  if (!file) {
+    showBanner(errBox, '请先选择一个 CSV 文件。');
+    return;
+  }
+  // 与服务端 MAX_BODY_BYTES 同口径（1MB）：前端先拦一次，省一次注定失败的上传
+  if (file.size > 1024 * 1024) {
+    showBanner(errBox, '文件 ' + Math.ceil(file.size / 1024) + 'KB 超过 1MB 上限，请拆分后分批导入。');
+    return;
+  }
+  const dryRun = !($('impCommit') && $('impCommit').checked);
+
+  btn.disabled = true;
+  btn.textContent = dryRun ? '预检中…' : '导入中…';
+  setFoldState('impSum', dryRun ? '预检中…' : '导入中…', '');
+  try {
+    const buf = await file.arrayBuffer();
+    const url = new URL('/api/import/csv', window.location.origin);
+    url.searchParams.set('dry_run', dryRun ? 'true' : 'false');
+    let res;
+    try {
+      res = await fetch(url.toString(), {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'text/csv', Accept: 'application/json' }),
+        body: buf,
+      });
+    } catch (netErr) {
+      throw new Error('请求被中断：最常见原因是文件超过 1MB（服务端上限），也可能是服务不可达。');
+    }
+    let body = null;
+    try { body = await readBody(res); } catch (parseErr) { body = null; }
+    if (!res.ok) throwHttpError(res, body, !!state.token);   // 401 走统一出口，其余在这里抛
+    renderImportResult(body, dryRun);
+    const n = (body && typeof body.imported === 'number') ? body.imported : 0;
+    setFoldState('impSum', dryRun ? ('预检通过 ' + n + ' 条') : ('已写入 ' + n + ' 条'), 'ok');
+    openFold('impDetails');
+  } catch (e) {
+    const errs = (e && e.status)
+      ? importErrorsOf(e.body, e.status)
+      : [{ line: 0, message: (e && e.message) ? e.message : String(e) }];
+    showBanner(errBox, '导入未执行：' + errs.length + ' 处问题，原因逐条列在下方。');
+    clear(box);
+    const ul = el('ul');
+    errs.forEach(function (it) {
+      const line = (it && it.line) ? ('第 ' + it.line + ' 行：') : '';
+      ul.appendChild(el('li', { text: line + ((it && it.message) || '') }));
+    });
+    box.appendChild(ul);
+    openFold('impDetails');
+    setFoldState('impSum', '导入失败，见逐行说明', 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '开始导入';
   }
 }
 

@@ -83,6 +83,10 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     # B 批·局部补排后端：GET /api/slots（只读，透出 m2.find_slots）。同 B4 事故，
     # 整个 api_slots.py 没合进 main 时 routes.scan() 永远查不出缺失，必须显式登记。
     ("GET", "/api/slots"),
+    # 批量导入（卡 import-ui，2026-11-28）：接口 2026-11 就已合进 main，但白名单
+    # 一直没登记 —— 逐路由检查靠 routes.scan() 是能看见它的，白名单缺的后果是
+    # 「整个 api_import.py 没合进 main」时 doctor 不会红（事故二那类）。
+    ("POST", "/api/import/csv"),
 })
 
 CHECKS: list[tuple[str, bool, str]] = []  # (名称, 是否通过, 说明)
