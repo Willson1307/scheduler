@@ -72,11 +72,21 @@ def submit_request(method, path, query, body, headers, context=None):
     if not isinstance(target_id, str) or not target_id.strip():
         raise ApiError(400, "缺少 target_id（要改哪条周期日程的起始日）")
     if not isinstance(payload, dict) or not isinstance(payload.get("after"), dict):
-        raise ApiError(400, "缺少 payload.after（{valid_from: 'YYYY-MM-DD'}）")
-    new_valid_from = payload["after"].get("valid_from")
-    if new_valid_from is None:
-        raise ApiError(400, "缺少 payload.after.valid_from（新的起始日）")
-    new_valid_from = B9.parse_date(new_valid_from)  # 严格 YYYY-MM-DD
+        raise ApiError(400, "缺少 payload.after（{valid_from: 'YYYY-MM-DD'} 或 {slot_bitmap: '0x6'}）")
+    after = payload["after"]
+    kind = K.change_kind(scope, op, after)
+    if kind is None:
+        raise ApiError(
+            400,
+            f"payload.after 的键必须是 {list(K.SUPPORTED_AFTER_KEYS)} 中的一个"
+            f"（且只能一个），收到 {sorted(after)}",
+        )
+    new_valid_from = None
+    if kind == "slot_bitmap":
+        after = {"slot_bitmap": K.parse_week_mask(after.get("slot_bitmap"))}
+    else:
+        new_valid_from = B9.parse_date(after.get("valid_from"))  # 严格 YYYY-MM-DD
+        after = {"valid_from": new_valid_from}
 
     cfg = config.get_current_config()
     conn = config.open_db()
@@ -92,7 +102,9 @@ def submit_request(method, path, query, body, headers, context=None):
         # 🔴 倒置区间拦截（rCMOFk 缺陷3）：after.valid_from 晚于目标 valid_to
         #    时不能放行——落库后区间反转（valid_from > valid_to）。原实现提交、
         #    批准都放行，坏数据静默入库。这里在提交时就拦（400 零写入）。
-        if date.fromisoformat(new_valid_from) > date.fromisoformat(target["valid_to"]):
+        if new_valid_from is not None and (
+            date.fromisoformat(new_valid_from) > date.fromisoformat(target["valid_to"])
+        ):
             raise ApiError(
                 400,
                 f"区间倒置：新起始日 {new_valid_from} 晚于目标结束日"
@@ -100,10 +112,7 @@ def submit_request(method, path, query, body, headers, context=None):
             )
 
         before = K.capture_before(conn, target)
-        payload_json = json.dumps(
-            {"before": before, "after": {"valid_from": new_valid_from}},
-            ensure_ascii=False,
-        )
+        payload_json = json.dumps({"before": before, "after": after}, ensure_ascii=False)
         request_id = K.new_request_id()
         conn.execute(
             "INSERT INTO change_requests"
@@ -233,18 +242,22 @@ def approve_request(method, path, query, body, headers, context=None):
 
         # 批准时重跑校验：按 after.valid_from 重新展开，撞车 → 409 零写入。
         target = B9.load_target(conn, req["org_id"], req["target_id"])  # 已删 → 404
-        new_valid_from = K.request_payload(req)["after"]["valid_from"]
+        after = K.request_payload(req)["after"]
+        kind = K.change_kind(req["scope"], req["op"], after)
+        if kind is None:
+            raise ApiError(409, "这条请求的变更类型不受支持（可能是旧版本提交的）")
 
         # 🔴 竞态覆盖拦截（rCMOFk 缺陷4）：同目标两条 pending 先后批准时，
         #    第二条必须 409，不能静默覆盖第一条的落库结果。以提交时抓的
         #    before 快照为凭：目标当前 valid_from 已不是提议时记录的
         #    before.valid_from → 数据被他人改动 → 409「请重新提议」，零写入。
         before = K.request_payload(req)["before"]
-        if target["valid_from"] != before.get("valid_from"):
+        # 按变更种类比对「提交时抓的那一列」：改节次比 slot_bitmap，改期比 valid_from。
+        if target[kind] != before.get(kind):
             raise ApiError(409, "数据已被他人改动，请重新提议")
 
         slot_cfg = B9.load_slot_config(conn, req["org_id"])
-        problems = K.validate_apply(conn, req["org_id"], target, new_valid_from, slot_cfg)
+        problems = K.validate_apply(conn, req["org_id"], target, after, slot_cfg)
         if problems:
             # v1.1（卡 rHrY9D）出向 D3：把硬约束串翻成老师能读懂的拒绝理由。
             # 🔴 实测口径：`hard_violations()` 返回的**已经是中文、且已含对象名**

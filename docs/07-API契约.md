@@ -900,6 +900,35 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 重复登录名 | 409（不覆盖既有账号） |
 | 不含字段 | 响应**永远不含** `password_hash` |
 
+---
+
+## 21. 审批扩展：改节次（2026-11-29，卡 D1a）
+
+> 此前 `apply_change` 只认「`scope=permanent` + `op=update` + 只改 `valid_from`」，
+> 其余组合直接 `ValueError`。审批流因此只能办一件事：改起始日。
+> 本节记录**第一类**扩展（改节次）；换教师 / 取消某次仍**未实现**。
+
+### 21.1 三类变更的落库组合（当前进度）
+
+| 变更 | scope | op | `payload.after` | 状态 |
+|---|---|---|---|---|
+| 改起始日 | `permanent` | `update` | `{"valid_from":"YYYY-MM-DD"}` | ✅ 已有 |
+| **改节次** | `permanent` | `update` | `{"slot_bitmap":"0x10000"}` | ✅ 本节（D1a） |
+| 换教师 | `permanent` | `update` | `{"teacher_id":"obj_x"}` | ⬜ 未实现（D1b） |
+| 取消某次 | `once` | `delete` | `{"date":"YYYY-MM-DD"}` | ⬜ 未实现（D1c） |
+
+### 21.2 改节次的口径
+
+| 项 | 内容 |
+|---|---|
+| `after` 的键 | **必须且只能有一个**（`valid_from` 或 `slot_bitmap`）。混填 → **400**（混填无法定义语义） |
+| `slot_bitmap` | 十六进制字符串，可带 `0x`；最多 7×16=112 位；**不能为 0**（空掩码等于「把课删了」，那不是改节次） |
+| 提交 | 只登记 + 抓 before 快照（含 `slot_bitmap`），**零业务写入** |
+| 批准 | 按 `after` 重新展开 → `build_occupancy`（剔除目标）→ `hard_violations`；撞车 → **409 零写入**，请求回 `pending` |
+| 竞态 | 按**变更种类**比对：改节次比 `slot_bitmap`、改期比 `valid_from`（拿错列会把「没被改动」判成「被改动」） |
+| 自批 | 仍然 **403**（口径不因扩展而放松） |
+| 落库 | `UPDATE schedule_periodic SET slot_bitmap = ?`；**不 commit**，由 approve handler 同一事务提交 |
+
 ## 变更记录
 
 | 日期 | 变更 | 谁改的 |
@@ -919,3 +948,4 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-29 | **新增 §18 课表导出与打印**（卡 B3）：`GET /api/export/schedules`（format=csv\|print），一行 = (日期, 节次, 班级)，年级大会在每个班各一行；聚合走 `build_occupancy(expand_groups=False)` + 源表，不用 grid/titles；打印视图 A4 一页一班、零外链。纯追加 | 队长（AI 辅助） |
 | 2026-11-29 | **新增 §19 改密 / 强制改密 / 令牌**（卡 C1 + C3）：`POST /api/password`；未改密账号写接口一律 403（顶层 `code=password_change_required`），**白名单枚举 `{/api/ping, /api/password}`**——放行埋点是为了试用数据不断流，放行改密接口是为了不死锁；令牌 `exp=7d` + `users.token_version` 吊销。纯追加 | 队长（AI 辅助） |
 | 2026-11-29 | **新增 §20 账号管理**（卡 C2）：`GET/POST /api/users`、`/status`、`/reset`；可见集合 = 授权组 user 后代 ∪ {自己}（不用 org_id 过滤，否则年级组长能列全校）；停用/重置同时 `token_version+1` 令旧令牌失效；一次性口令只出现一次。纯追加 | 队长（AI 辅助） |
+| 2026-11-29 | **新增 §21 审批扩展（改节次）**（卡 D1a）：`payload.after` 按**键**分派变更种类（`valid_from` / `slot_bitmap`，必须恰好一个）；批准仍重跑 `hard_violations`，撞车 409 零写入；竞态比对按种类取列。换教师 / 取消某次**未实现**，表里明确标注 | 队长（AI 辅助） |
