@@ -93,6 +93,16 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     # 没合进 main 时，routes.scan() 遍历现存表永远查不出缺失（事故二那类）。
     ("POST", "/api/import/objects"),
     ("GET", "/api/import/template"),
+    # 学期 / 作息 / 日历（卡 P1-1，2026-11-29）：换学校的三个写入口。
+    # ⚠️ 作息是 /api/period-slots，不是 /api/slots —— 后者已被「查空位」（B 批）
+    # 占用，同路径两种语义会让排障时无法判断 400 到底来自哪一边。
+    ("GET", "/api/terms"),
+    ("POST", "/api/terms"),
+    ("GET", "/api/period-slots"),
+    ("POST", "/api/period-slots"),
+    ("GET", "/api/calendar/days"),
+    ("POST", "/api/calendar/days"),
+    ("DELETE", "/api/calendar/days"),
 })
 
 CHECKS: list[tuple[str, bool, str]] = []  # (名称, 是否通过, 说明)

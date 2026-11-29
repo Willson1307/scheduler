@@ -5560,3 +5560,247 @@ function bindObjectImport() {
 }
 
 document.addEventListener('DOMContentLoaded', bindObjectImport);
+
+/* =============================================================================
+ * 14. 学期 / 作息 / 日历（2026-11-29 卡 P1-1）
+ * -----------------------------------------------------------------------------
+ * 编号说明同 13：接在文件末尾，不参与重编号。
+ *
+ * 🔴 三条口径：
+ *   1. 写接口只有 own 档能过（教师天花板 propose → 403）。按钮不按权限灰，
+ *      被拒就显示后端原文（AGENTS §8：前端不推权限）。
+ *   2. 调休必须带「按周几」：不填后端 400，前端不替用户猜。
+ *   3. 改作息会影响已排课的时间显示，保存后提示复核周视图（后端也回 affected_schedules）。
+ * ========================================================================== */
+
+const DOW_LABEL = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+function termErrBox() {
+  return $('termErr');
+}
+
+/** 小工具：往容器里放一行「空态」文案，避免留白。 */
+function emptyLine(node, text) {
+  clear(node);
+  node.appendChild(el('div', { cls: 'empty', text: text }));
+}
+
+function renderTerms(terms) {
+  const box = $('termList');
+  if (!box) return;
+  if (!terms.length) {
+    emptyLine(box, '还没有学期。先建一个，否则算不出周次与单双周。');
+    return;
+  }
+  clear(box);
+  const table = el('table', { cls: 'grid' });
+  const head = el('tr');
+  ['名称', '起始', '结束', '第 1 周'].forEach(function (t) {
+    head.appendChild(el('th', { text: t }));
+  });
+  table.appendChild(head);
+  terms.forEach(function (t) {
+    const tr = el('tr');
+    tr.appendChild(el('td', { text: t.name }));
+    tr.appendChild(el('td', { text: t.start_date }));
+    tr.appendChild(el('td', { text: t.end_date }));
+    tr.appendChild(el('td', { text: t.week1_parity === 2 ? '双周' : '单周' }));
+    table.appendChild(tr);
+  });
+  box.appendChild(table);
+}
+
+function renderSlots(slots) {
+  const box = $('psList');
+  if (!box) return;
+  if (!slots.length) {
+    emptyLine(box, '还没有作息配置。每一节的时间都要有，否则课表无法按时段显示。');
+    return;
+  }
+  clear(box);
+  const table = el('table', { cls: 'grid' });
+  const head = el('tr');
+  ['周几', '节次', '时间', '状态'].forEach(function (t) {
+    head.appendChild(el('th', { text: t }));
+  });
+  table.appendChild(head);
+  slots.slice(0, 120).forEach(function (s) {
+    const tr = el('tr');
+    tr.appendChild(el('td', { text: DOW_LABEL[s.day_of_week] || String(s.day_of_week) }));
+    tr.appendChild(el('td', { text: '第 ' + s.idx + ' 节' }));
+    tr.appendChild(el('td', { text: s.start_time + ' – ' + s.end_time }));
+    tr.appendChild(el('td', { text: s.enabled ? '启用' : '停用' }));
+    table.appendChild(tr);
+  });
+  box.appendChild(table);
+  if (slots.length > 120) {
+    box.appendChild(el('p', {
+      cls: 'note',
+      text: '共 ' + slots.length + ' 条，这里只展示前 120 条（保存某一条见上方表单）。',
+    }));
+  }
+}
+
+function renderCalendar(days) {
+  const box = $('calList');
+  if (!box) return;
+  if (!days.length) {
+    emptyLine(box, '这个区间里没有放假或调休设置。');
+    return;
+  }
+  clear(box);
+  const ul = el('ul');
+  days.forEach(function (d) {
+    const li = el('li');
+    const what = (d.kind === 'holiday')
+      ? '放假'
+      : ('调休 → 按' + (DOW_LABEL[d.as_of_dow] || ('周' + d.as_of_dow)) + '上课');
+    li.appendChild(el('span', { text: d.date + '：' + what + (d.note ? '（' + d.note + '）' : '') }));
+    const btn = el('button', { type: 'button', text: '撤销' });
+    btn.addEventListener('click', function () { clearCalendarDay(d.date); });
+    li.appendChild(btn);
+    ul.appendChild(li);
+  });
+  box.appendChild(ul);
+}
+
+async function loadTermConfig() {
+  const errBox = termErrBox();
+  showBanner(errBox, null);
+  setFoldState('termSum', '加载中…', '');
+  try {
+    const terms = ((await apiGet('/api/terms', withGroup({}))) || {}).terms || [];
+    renderTerms(terms);
+    const slots = ((await apiGet('/api/period-slots', withGroup({}))) || {}).slots || [];
+    renderSlots(slots);
+    let from = '';
+    let to = '';
+    if (terms.length) {
+      from = terms[0].start_date;
+      to = terms[terms.length - 1].end_date;
+    }
+    if (from && to) {
+      const days = ((await apiGet('/api/calendar/days', withGroup({ from: from, to: to }))) || {}).days || [];
+      renderCalendar(days);
+    } else {
+      renderCalendar([]);
+    }
+    setFoldState('termSum', terms.length + ' 个学期 · ' + slots.length + ' 条作息', 'ok');
+  } catch (e) {
+    showBanner(errBox, '加载失败：' + ((e && e.message) ? e.message : String(e)));
+    setFoldState('termSum', '加载失败', 'error');
+    emptyLine($('termList'), '加载失败，见上方提示。');
+    emptyLine($('psList'), '加载失败，见上方提示。');
+    emptyLine($('calList'), '加载失败，见上方提示。');
+  }
+}
+
+async function saveTerm() {
+  const errBox = termErrBox();
+  showBanner(errBox, null);
+  const name = ($('termName') && $('termName').value || '').trim();
+  const start = ($('termStart') && $('termStart').value) || '';
+  const end = ($('termEnd') && $('termEnd').value) || '';
+  if (!name || !start || !end) {
+    showBanner(errBox, '名称、起始日期、结束日期都要填。');
+    return;
+  }
+  try {
+    await apiPost('/api/terms', withGroup({}), {
+      name: name,
+      start_date: start,
+      end_date: end,
+      week1_parity: parseInt(($('termParity') && $('termParity').value) || '1', 10),
+    });
+    if ($('termName')) $('termName').value = '';
+    await loadTermConfig();
+  } catch (e) {
+    showBanner(errBox, '保存学期失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function saveSlot() {
+  const errBox = termErrBox();
+  showBanner(errBox, null);
+  const payload = {
+    day_of_week: parseInt(($('psDow') && $('psDow').value) || '1', 10),
+    idx: parseInt(($('psIdx') && $('psIdx').value) || '1', 10),
+    start_time: ($('psStart') && $('psStart').value) || '',
+    end_time: ($('psEnd') && $('psEnd').value) || '',
+    enabled: ($('psEnabled') && $('psEnabled').checked) ? 1 : 0,
+  };
+  if (!payload.start_time || !payload.end_time) {
+    showBanner(errBox, '开始时间与结束时间都要填。');
+    return;
+  }
+  try {
+    const res = await apiPost('/api/period-slots', withGroup({}), { slots: [payload] });
+    await loadTermConfig();
+    if (res && typeof res.affected_schedules === 'number') {
+      showBanner(
+        errBox,
+        '已保存。影响 ' + res.affected_schedules + ' 条已排日程的时间显示，请复核周视图。'
+      );
+      const box = $('termErr');
+      if (box) box.className = 'banner ok';
+    }
+  } catch (e) {
+    showBanner(errBox, '保存作息失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function saveCalendarDay() {
+  const errBox = termErrBox();
+  showBanner(errBox, null);
+  const date = ($('calDate') && $('calDate').value) || '';
+  const kind = ($('calKind') && $('calKind').value) || 'holiday';
+  if (!date) {
+    showBanner(errBox, '请先选日期。');
+    return;
+  }
+  const payload = { date: date, kind: kind };
+  if (kind === 'makeup') {
+    payload.as_of_dow = parseInt(($('calDow') && $('calDow').value) || '1', 10);
+  }
+  try {
+    await apiPost('/api/calendar/days', withGroup({}), payload);
+    await loadTermConfig();
+  } catch (e) {
+    showBanner(errBox, '保存失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function clearCalendarDay(date) {
+  const errBox = termErrBox();
+  showBanner(errBox, null);
+  try {
+    await apiDelete('/api/calendar/days', withGroup({ date: date }));
+    await loadTermConfig();
+  } catch (e) {
+    showBanner(errBox, '撤销失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+function bindTermConfig() {
+  const details = $('termDetails');
+  if (details) {
+    // 首次展开才加载：这三个列表对多数用户是「配一次就不动」，不该拖慢首屏
+    details.addEventListener('toggle', function () {
+      if (details.open && !details.dataset.loaded) {
+        details.dataset.loaded = '1';
+        loadTermConfig();
+      }
+    });
+  }
+  const pairs = [
+    ['termBtn', saveTerm],
+    ['psBtn', saveSlot],
+    ['calBtn', saveCalendarDay],
+  ];
+  pairs.forEach(function (pair) {
+    const node = $(pair[0]);
+    if (node) node.addEventListener('click', pair[1]);
+  });
+}
+
+document.addEventListener('DOMContentLoaded', bindTermConfig);
