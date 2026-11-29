@@ -318,7 +318,10 @@ def list_conflicts(method, path, query, body, headers, context=None):
     try:
         # 越权校验 + group → org_id（越权 403，组不存在 404）
         _group, org_id = K.resolve_authorized_org(conn, user_id, group)
-        payload = K.conflict_payload(conn, org_id, cfg)
+        # P1-3：传「用户显式给的 group」（不是 resolve 之后的默认组）——
+        # 不带 group 的调用（契约 §5 标为可选，test_contract 就是这么打的）
+        # 保持原来的**组织口径**逐字不变；带了才收窄到本组。
+        payload = K.conflict_payload(conn, org_id, cfg, group_id=group)
         # 活动窗口哨兵：只加字段，不改内核已定的 count/raw_count/window/items
         payload["activity_window"] = activity_window_advisory(conn, org_id, payload["window"])
         return _enrich(conn, payload)

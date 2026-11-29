@@ -231,8 +231,11 @@
 | 项 | 内容 |
 |---|---|
 | 请求 | `group`（可选） |
-| 响应 200 | `{"count": 23, "items":[{"a":{...},"b":{...},"date":"2026-09-23","slots":"0x0006","readable":[{"day":3,"period":1}]}]}` |
+| 响应 200 | `{"count": 23, "raw_count": 23, "scope":"org"\|"group", "group_id":"…", "window":{...}, "items":[{"a":{...},"b":{...},"date":"2026-09-23","slots":"0x0006","readable":[{"day":3,"period":1}]}]}` |
 | 说明 | 🔴 **必须服务端聚合**：按「哪两条日程 × 哪天 × 哪几节」聚合，否则同班 40 名学生会把一处冲突刷成 40 条 |
+| 🔴 按组收窄（2026-11-29，P1-3） | 传 `group` → 只保留**任一侧日程与这一组有关**的冲突（参与者/资源落在该组的下级闭包里）。不传 `group` → 仍是组织口径（与改动前逐字一致）。`count` 与 `raw_count` 的定义不变（聚合组数 / 过滤后的原始条数） |
+| 为什么按「日程相关」而不是冲突的 `object_id` | 一条冲突可能只发生在**教师**身上（同一老师被两个班排了课），而教师**不挂** `object_edges`（只走 group_roles 授权）。只看 `object_id` 会把「本班老师被外班占用」这类最该看的冲突滤掉 |
+| 新增字段 | 仅在**带 `group`** 时附 `scope:"group"` 与 `group_id`；不带 `group` 时不附任何新字段（响应与改动前逐字一致，`test_server_api.test_payload_shape` 冻结了那四个键） |
 
 ✅ **已定（队长 2026-10-01）：数据给全**。`a` / `b` 结构相同，字段一律齐全：
 
@@ -788,3 +791,4 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-29 | **新增 §16 对象与名单导入 + 导入模板**（卡 P0-1 / P0-4）：`POST /api/import/objects?type=` 一条路由四种类型（classes/teachers/students/resources），`GET /api/import/template?type=` 出带取值说明的模板；含「不自动建上级」「同名跳过并计数」「超 2000 行截断而非 400」「初始口令只在响应出现一次」「审计写 import_events 不写 event_log」五条硬口径。纯追加，§15 及更早小节未改；同批给 doctor 白名单补登记两条路由 | 队长（AI 辅助） |
 | 2026-11-29 | **§15 两处语义变更**（卡 P0-2 / P0-3）：①行级重复（批内 + 库中已存在）由 **400 改为跳过并计数**（新增 `skipped` / `skips[]`），否则「同一份文件导第二次」必然失败；②数据行超 2000 由 **400 改为先写前 2000 行** + `truncated` / `total_rows` / `next_hint`，前端按 1500 行/批切片。响应只增字段，不改既有字段语义 | 队长（AI 辅助） |
 | 2026-11-29 | **新增 §17 学期 / 作息 / 日历**（卡 P1-1）：`GET|POST /api/terms`、`GET|POST /api/period-slots`、`GET|POST|DELETE /api/calendar/days`。要点：同名学期 409 不覆盖（领域层 `create_term` 是 INSERT OR REPLACE）；作息走 `/api/period-slots` 而非 `/api/slots`（后者已是「查空位」）；调休写 `schedule_exceptions(as_of)` 而非 `calendar_exceptions(makeup)`（后者已无效果）；同日放假与调休互斥 409。纯追加，§1–§16 未改 | 队长（AI 辅助） |
+| 2026-11-29 | **§5 冲突接口按组收窄**（卡 P1-3）：传 `group` 时只返回「任一侧日程与该组相关」的冲突（之前 `group` 只做授权校验、结果仍是组织口径，跨组任课教师会看到无关冲突）。新增 `scope` / `group_id` 两个字段；`count`/`raw_count` 定义不变；不传 `group` 时行为与改动前逐字一致 | 队长（AI 辅助） |
