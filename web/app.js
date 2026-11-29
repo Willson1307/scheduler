@@ -3577,6 +3577,55 @@ async function querySlots() {
  *      看到「网络错误」，永远想不到是文件大小。
  * ========================================================================== */
 
+/** 每批发送的数据行数。必须 < 服务端 MAX_ROWS(2000)：留出表头与偏移余量。 */
+const BATCH_ROWS = 1500;
+
+/**
+ * 按行把 CSV 切成多批（P0-3）。
+ *
+ * 🔴 全程在**字节层**切（只在 0x0A 处断行），绝不先 decode：
+ *    UTF-8 与 GB18030 都是 ASCII 兼容的，换行字节永远是 0x0A；
+ *    而一旦先 decode 成字符串，GB18030 就救不回来了（同 10.8b 的理由）。
+ * 每批都带上原文件表头，所以服务端每批都能独立解析、独立报行号。
+ *
+ * ⚠️ 已知限制：字段内部含换行（引号包裹的多行单元格）会被切断。
+ *    课表 CSV 没有这种数据；真遇到时服务端会以「行错误 + 行号」报出来，不会静默。
+ */
+function csvBatches(buf, batchRows) {
+  const size = batchRows || BATCH_ROWS;
+  const u8 = new Uint8Array(buf);
+  const lineEnds = [];      // 每行的 [起, 止) 字节下标（止 = 换行符位置，不含）
+  let start = 0;
+  for (let i = 0; i < u8.length; i++) {
+    if (u8[i] === 10) {
+      lineEnds.push([start, i]);
+      start = i + 1;
+    }
+  }
+  if (start < u8.length) lineEnds.push([start, u8.length]);
+  if (lineEnds.length <= 1) return [];   // 只有表头 → 没有数据行
+
+  const header = u8.slice(lineEnds[0][0], lineEnds[0][1]);
+  const totalLines = lineEnds.length - 1;
+  const out = [];
+  for (let i = 1; i < lineEnds.length; i += size) {
+    const end = Math.min(i + size, lineEnds.length);
+    const dataStart = lineEnds[i][0];
+    const dataEnd = lineEnds[end - 1][1];
+    const chunk = new Uint8Array(header.length + 1 + (dataEnd - dataStart));
+    chunk.set(header, 0);
+    chunk[header.length] = 10;
+    chunk.set(u8.slice(dataStart, dataEnd), header.length + 1);
+    out.push({
+      body: chunk,
+      firstLine: i + 1,        // 本批第一行在**原文件**里的物理行号（表头算第 1 行）
+      rows: end - i,
+      totalLines: totalLines,
+    });
+  }
+  return out;
+}
+
 /** 把后端两种错误形状统一成 [{line, message}]。 */
 function importErrorsOf(body, status) {
   const list = (body && Array.isArray(body.errors)) ? body.errors : [];
@@ -3596,6 +3645,26 @@ function renderImportResult(body, dryRun) {
     cls: 'banner ok',
     text: (dryRun ? '预检通过：将导入 ' + n + ' 条' : '导入完成：已写入 ' + n + ' 条') + enc + '。',
   }));
+  const skipped = (body && typeof body.skipped === 'number') ? body.skipped : 0;
+  if (skipped) {
+    box.appendChild(el('p', {
+      cls: 'note',
+      text: '跳过 ' + skipped + ' 条：与已有的行或库中已有日程重复，没有重复写（幂等）。',
+    }));
+  }
+  // 截断不是失败：要告诉用户「还剩多少、从第几行接着导」
+  if (body && body.truncated && body.next_hint) {
+    box.appendChild(el('p', { cls: 'banner error', text: body.next_hint }));
+  }
+  const skips = (body && Array.isArray(body.skips)) ? body.skips : [];
+  if (skips.length) {
+    const sul = el('ul');
+    skips.forEach(function (s) {
+      const line = (s && s.line) ? ('第 ' + s.line + ' 行：') : '';
+      sul.appendChild(el('li', { text: line + ((s && s.message) || '') }));
+    });
+    box.appendChild(sul);
+  }
   const c = body && body.conflicts;
   if (c && typeof c.count === 'number') {
     box.appendChild(el('p', {
@@ -3634,30 +3703,65 @@ async function runImport() {
   btn.disabled = true;
   btn.textContent = dryRun ? '预检中…' : '导入中…';
   setFoldState('impSum', dryRun ? '预检中…' : '导入中…', '');
+  let lastBatch = null;
   try {
     const buf = await file.arrayBuffer();
-    const url = new URL('/api/import/csv', window.location.origin);
-    url.searchParams.set('dry_run', dryRun ? 'true' : 'false');
-    let res;
-    try {
-      res = await fetch(url.toString(), {
-        method: 'POST',
-        headers: authHeaders({ 'Content-Type': 'text/csv', Accept: 'application/json' }),
-        body: buf,
-      });
-    } catch (netErr) {
-      throw new Error('请求被中断：最常见原因是文件超过 1MB（服务端上限），也可能是服务不可达。');
+    const batches = csvBatches(buf);
+    if (!batches.length) {
+      throw new Error('文件里只有表头、没有数据行。');
     }
-    let body = null;
-    try { body = await readBody(res); } catch (parseErr) { body = null; }
-    if (!res.ok) throwHttpError(res, body, !!state.token);   // 401 走统一出口，其余在这里抛
-    renderImportResult(body, dryRun);
-    const n = (body && typeof body.imported === 'number') ? body.imported : 0;
-    setFoldState('impSum', dryRun ? ('预检通过 ' + n + ' 条') : ('已写入 ' + n + ' 条'), 'ok');
+    const totalRows = batches[0].totalLines;
+    let imported = 0;
+    let skipped = 0;
+    const allSkips = [];
+    let lastBody = null;
+    for (let i = 0; i < batches.length; i++) {
+      const b = batches[i];
+      lastBatch = b;
+      const done = (i === 0) ? 0 : (b.firstLine - 2);
+      setFoldState('impSum', '已导入 ' + done + '/' + totalRows + ' 行…', '');
+      btn.textContent = '导入中 ' + (i + 1) + '/' + batches.length + '…';
+      const url = new URL('/api/import/csv', window.location.origin);
+      url.searchParams.set('dry_run', dryRun ? 'true' : 'false');
+      let res;
+      try {
+        res = await fetch(url.toString(), {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'text/csv', Accept: 'application/json' }),
+          body: b.body,
+        });
+      } catch (netErr) {
+        throw new Error('请求被中断：最常见原因是单批数据超过 1MB（服务端上限），也可能是服务不可达。');
+      }
+      let body = null;
+      try { body = await readBody(res); } catch (parseErr) { body = null; }
+      if (!res.ok) throwHttpError(res, body, !!state.token);   // 401 走统一出口，其余在这里抛
+      imported += (body && typeof body.imported === 'number') ? body.imported : 0;
+      skipped += (body && typeof body.skipped === 'number') ? body.skipped : 0;
+      const off = b.firstLine - 2;   // 本批行号 → 原文件行号
+      ((body && Array.isArray(body.skips)) ? body.skips : []).forEach(function (s) {
+        allSkips.push({
+          line: (s && s.line) ? (off + s.line - 1) : 0,
+          message: (s && s.message) || '',
+        });
+      });
+      lastBody = body;
+    }
+    renderImportResult(Object.assign({}, lastBody || {}, {
+      imported: imported,
+      skipped: skipped,
+      skips: allSkips,
+    }), dryRun);
+    setFoldState('impSum', dryRun ? ('预检通过 ' + imported + ' 条') : ('已写入 ' + imported + ' 条'), 'ok');
     openFold('impDetails');
   } catch (e) {
+    // 行号必须换回「原文件」口径：分批后服务端只知道自己那一批的行号
+    const offset = (lastBatch && lastBatch.firstLine) ? (lastBatch.firstLine - 2) : 0;
     const errs = (e && e.status)
-      ? importErrorsOf(e.body, e.status)
+      ? importErrorsOf(e.body, e.status).map(function (it) {
+          if (!it || !it.line || it.line < 2) return it;
+          return { line: offset + it.line - 1, message: it.message };
+        })
       : [{ line: 0, message: (e && e.message) ? e.message : String(e) }];
     showBanner(errBox, '导入未执行：' + errs.length + ' 处问题，原因逐条列在下方。');
     clear(box);

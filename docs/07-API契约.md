@@ -669,9 +669,10 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 必填列 | 班级、教师、课程、星期、开始节次（缺任一 → 400，回显缺了哪几列） |
 | 可选列 | 持续节次、教室、生效起始、生效结束、周次 |
 | 未知列 | **400 并回显列名**（不静默忽略） |
-| 上限 | 请求体 **1MB**（`http_api.MAX_BODY_BYTES`，超限 **413**，此时服务端不读请求体直接断连）；数据行 **2000**（超限 400，报 `line` = MAX_ROWS+2） |
+| 上限 | 请求体 **1MB**（`http_api.MAX_BODY_BYTES`，超限 **413**，此时服务端不读请求体直接断连）；数据行 **2000** —— 🔴 2026-11-29 起**超限不再 400**：先写前 2000 行并返回 `truncated:true` + `next_hint`，前端按 **1500 行/批**切片推进（P0-3） |
+| 🔴 幂等（2026-11-29 起） | 批内重复行与「库中已存在完全相同日程」**一律跳过并计数**，不再 400。同一文件连导两次：第二次 `imported=0`、`skipped=N`，日程总数不变。跳过必须带 `line` 与原因（静默跳过与静默写入一样危险） |
 | dry_run 语义 | 缺省 **true**：只预检、库内 0 条新增（实现是库副本上跑完再丢）。写库必须显式 `false` |
-| 成功响应 | `200 {"ok":true,"dry_run":bool,"imported":N,"errors":[],"encoding":"utf-8-sig"\|"gb18030","conflicts":{"count":N,"from":"YYYY-MM-DD","to":"YYYY-MM-DD","advisory"?}}` |
+| 成功响应 | `200 {"ok":true,"dry_run":bool,"imported":N,"skipped":M,"truncated":bool,"total_rows":T,"errors":[],"skips":[{"line":N,"message":"..."}],"encoding":"utf-8-sig"\|"gb18030","next_hint":str\|null,"conflicts":{"count":N,"from":"YYYY-MM-DD","to":"YYYY-MM-DD","advisory"?}}` |
 | 行错误响应 | `400 {"ok":false,"dry_run":bool,"imported":0,"errors":[{"line":N,"message":"..."}],"encoding":"..."}` —— **任一行错就列全部错误行**，一条不漏；库内 0 条新增 |
 | ⚠️ 冲突统计口径 | 统计区间超过 **62 天**自动截断，附 `conflicts.advisory`。学校导整学期时，`count` 是**截断过**的数，不能说成全学期 |
 | ⚠️ 前端须适配 | 400 有**两种形状**（编码错 `{"error":...}` / 行错 `{"ok":false,"errors":[...]}`），只用一种解析会丢行号 |
@@ -739,3 +740,4 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-15 | **新增 §14 审批流读取侧可见性**（卡 rRK0Q5）：`GET /api/approvals` 与 `GET /api/approvals/events` 补可见性口径——本人或档位严格高于提出人（与只批下级同源），修复教师B 能看到教师A 改课申请的读取侧越权。纯追加，接口签名与响应结构未改 | 后端（张晋嘉，AI 辅助） |
 | 2026-11-28 | **新增 §15 `POST /api/import/csv`**（卡 import-ui）：接口 2026-11 就合进 `main` 但契约缺条目，本次按代码实际行为补记（两形态请求体 / 仅 own 档 / 1MB+2000 行上限 / dry_run 缺省 true / 400 两种错误形状 / 62 天截断 advisory）。纯追加，实现一行未改；同批给 doctor 白名单补登记该路由 | 队长（AI 辅助） |
 | 2026-11-29 | **新增 §16 对象与名单导入 + 导入模板**（卡 P0-1 / P0-4）：`POST /api/import/objects?type=` 一条路由四种类型（classes/teachers/students/resources），`GET /api/import/template?type=` 出带取值说明的模板；含「不自动建上级」「同名跳过并计数」「超 2000 行截断而非 400」「初始口令只在响应出现一次」「审计写 import_events 不写 event_log」五条硬口径。纯追加，§15 及更早小节未改；同批给 doctor 白名单补登记两条路由 | 队长（AI 辅助） |
+| 2026-11-29 | **§15 两处语义变更**（卡 P0-2 / P0-3）：①行级重复（批内 + 库中已存在）由 **400 改为跳过并计数**（新增 `skipped` / `skips[]`），否则「同一份文件导第二次」必然失败；②数据行超 2000 由 **400 改为先写前 2000 行** + `truncated` / `total_rows` / `next_hint`，前端按 1500 行/批切片。响应只增字段，不改既有字段语义 | 队长（AI 辅助） |
