@@ -338,8 +338,15 @@ def create(
     mode: str,
     new_mask_week: int | None,
     note: str | None,
+    commit: bool = True,
 ) -> str:
-    """写入一条 scope='schedule' 例外并 commit，返回 exception_id。"""
+    """写入一条 scope='schedule' 例外，返回 exception_id。
+
+    `commit=False` 给审批流用：批准要在**一个事务**里完成「校验 → 落库例外 →
+    改状态 → 记事件」，中途任何一步失败都要整体回滚。原来这里无条件 commit，
+    会让例外先落库、后面回滚不掉（409 变成半写入）。
+    默认 True，`api_exceptions` 的既有行为不变。
+    """
     exception_id = new_exception_id()
     conn.execute(
         "INSERT INTO schedule_exceptions"
@@ -355,7 +362,8 @@ def create(
             note,
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return exception_id
 
 

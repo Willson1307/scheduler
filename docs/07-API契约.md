@@ -915,7 +915,7 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 改起始日 | `permanent` | `update` | `{"valid_from":"YYYY-MM-DD"}` | ✅ 已有 |
 | **改节次** | `permanent` | `update` | `{"slot_bitmap":"0x10000"}` | ✅ 本节（D1a） |
 | **换教师** | `permanent` | `update` | `{"teacher_id":"obj_x"}` | ✅ 本节（D1b） |
-| 取消某次 | `once` | `delete` | `{"date":"YYYY-MM-DD"}` | ⬜ 未实现（D1c） |
+| **取消某次** | `once` | `delete` | `{"date":"YYYY-MM-DD"}` | ✅ 本节（D1c） |
 
 ### 21.1b 换教师的口径（D1b）
 
@@ -928,6 +928,18 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 批准侧 | 同一校验**再查一次**（提交后组织/授权可能变动），再跑 `hard_violations`：冲突方按**新教师**的占用算 |
 | 落库 | 删该日程 `role='teacher'` 的行 + 插新教师一行；**不 commit**（审批事务原子性）；⛔ 不走 `schedules._write_links`（那个是整组重写语义） |
 | 判据 | 批准后 `role='teacher'` **恰好一条**且是新教师；新教师同时段有课 → 409 零写入；自批 403 |
+
+### 21.1c 取消某次的口径（D1c）
+
+| 项 | 内容 |
+|---|---|
+| 组合 | `scope=once` + `op=delete` + `after.date`（YYYY-MM-DD）；不是「改节次的那种 delete」 |
+| 校验（批准时） | ① 日期在该日程有效期内；② 当天确实有课（expand_periodic 该日非空，已扣除放假/调休/既有例外）；③ 当天没有已生效的临时调整（有 → 409「请先撤销后再提议」） |
+| 为什么**不**跑 `hard_violations` | 取消只**减少**占用，不可能制造新冲突。跑一遍纯属浪费（且会给老师一个看不懂的 409） |
+| 落库 | `schedule_exceptions(scope='schedule', mode='cancel')`，走 `b9_kernels.create(commit=False)` |
+| 🔴 原子性 | `b9_kernels.create` 原来**无条件 commit**，会让例外先落库、后续失败回滚不掉（409 变成半写入）。现加 `commit: bool = True`，审批只传 `False`；`api_exceptions` 的既有行为不变 |
+| 竞态 | 不做「before 比对」——重复提交由「当天已有例外」这条校验挡住（两次提交都批会堆两条 cancel） |
+| 自批 | 仍然 403 |
 
 ### 21.2 改节次的口径
 
@@ -962,3 +974,4 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-29 | **新增 §20 账号管理**（卡 C2）：`GET/POST /api/users`、`/status`、`/reset`；可见集合 = 授权组 user 后代 ∪ {自己}（不用 org_id 过滤，否则年级组长能列全校）；停用/重置同时 `token_version+1` 令旧令牌失效；一次性口令只出现一次。纯追加 | 队长（AI 辅助） |
 | 2026-11-29 | **新增 §21 审批扩展（改节次）**（卡 D1a）：`payload.after` 按**键**分派变更种类（`valid_from` / `slot_bitmap`，必须恰好一个）；批准仍重跑 `hard_violations`，撞车 409 零写入；竞态比对按种类取列。换教师 / 取消某次**未实现**，表里明确标注 | 队长（AI 辅助） |
 | 2026-11-29 | **§21 追加换教师**（卡 D1b）：`after.teacher_id`；两层硬校验（本组织 + 组范围，组范围 = 闭包 ∪ 组上授权账号）；批准侧复查 + 按新教师算冲突；落库替换 teacher 一行且不 commit。⛔ 明确不叠档位判据 | 队长（AI 辅助） |
+| 2026-11-29 | **§21 追加取消某次**（卡 D1c）：`once+delete+date`；只校验「有效期 / 当天有课 / 无既有例外」，不跑硬约束（取消只减占用）；`b9_kernels.create` 增 `commit=False` 保证审批事务原子性（原实现无条件 commit，例外会残留） | 队长（AI 辅助） |

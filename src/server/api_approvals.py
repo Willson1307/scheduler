@@ -80,11 +80,9 @@ def submit_request(method, path, query, body, headers, context=None):
     payload = data.get("payload")
     reason = data.get("reason")
 
-    # -- 本卡只做这一条写路径，其余组合 400（不是静默跳过）--
-    if scope != "permanent":
-        raise ApiError(400, f"scope 只支持 'permanent'，收到 {scope!r}")
-    if op != "update":
-        raise ApiError(400, f"op 只支持 'update'，收到 {op!r}")
+    # -- 只做受支持的组合，其余 400（不是静默跳过）--
+    # 支持的组合见 docs/07 §21：permanent+update+{valid_from|slot_bitmap|teacher_id}
+    # 与 once+delete+{date}（取消某次）。
     if target_type != "schedule":
         raise ApiError(400, f"target_type 只支持 'schedule'，收到 {target_type!r}")
     if not isinstance(target_id, str) or not target_id.strip():
@@ -96,11 +94,14 @@ def submit_request(method, path, query, body, headers, context=None):
     if kind is None:
         raise ApiError(
             400,
-            f"payload.after 的键必须是 {list(K.SUPPORTED_AFTER_KEYS)} 中的一个"
-            f"（且只能一个），收到 {sorted(after)}",
+            "不支持的审批组合："
+            f"scope={scope!r} op={op!r} after 键={sorted(after)}。"
+            f"支持 permanent+update+{list(K.SUPPORTED_AFTER_KEYS)} 与 once+delete+['date']",
         )
     new_valid_from = None
-    if kind == "slot_bitmap":
+    if kind == "cancel_once":
+        after = {"date": B9.parse_date(after.get("date"))}
+    elif kind == "slot_bitmap":
         after = {"slot_bitmap": K.parse_week_mask(after.get("slot_bitmap"))}
     elif kind == "teacher_id":
         # 教师的存在性/范围要看库，放到 load_target 之后校验（见 _require_teacher_in_scope）
@@ -144,11 +145,13 @@ def submit_request(method, path, query, body, headers, context=None):
             "INSERT INTO change_requests"
             " (id, org_id, requester_id, scope, op, target_type, target_id,"
             "  payload_json, reason, status)"
-            " VALUES (?,?,?,'permanent','update','schedule',?,?,?,'pending')",
+            " VALUES (?,?,?,?,?,'schedule',?,?,?,'pending')",
             (
                 request_id,
                 org_id,
                 context["user_id"],
+                scope,
+                op,
                 target_id.strip(),
                 payload_json,
                 reason if isinstance(reason, str) else None,
@@ -284,12 +287,18 @@ def approve_request(method, path, query, body, headers, context=None):
         before = K.request_payload(req)["before"]
         # 按变更种类比对「提交时抓的那一列」：改期比 valid_from、改节次比 slot_bitmap、
         # 换教师比当时在任的老师集合（取错列会把「没被改动」判成「被改动」）。
-        field = "teacher_ids" if kind == "teacher_id" else kind
-        if K.current_change_field(conn, target, kind) != before.get(field):
-            raise ApiError(409, "数据已被他人改动，请重新提议")
+        if kind != "cancel_once":   # 取消某次的「已被改动」由 validate_cancel_once 判（已存在例外）
+            field = "teacher_ids" if kind == "teacher_id" else kind
+            if K.current_change_field(conn, target, kind) != before.get(field):
+                raise ApiError(409, "数据已被他人改动，请重新提议")
 
         slot_cfg = B9.load_slot_config(conn, req["org_id"])
-        problems = K.validate_apply(conn, req["org_id"], target, after, slot_cfg)
+        if kind == "cancel_once":
+            problems = K.validate_cancel_once(
+                conn, req["org_id"], target, after["date"], slot_cfg
+            )
+        else:
+            problems = K.validate_apply(conn, req["org_id"], target, after, slot_cfg)
         if problems:
             # v1.1（卡 rHrY9D）出向 D3：把硬约束串翻成老师能读懂的拒绝理由。
             # 🔴 实测口径：`hard_violations()` 返回的**已经是中文、且已含对象名**

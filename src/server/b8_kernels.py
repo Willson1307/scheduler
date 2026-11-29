@@ -55,6 +55,9 @@ _SUPPORTED_TARGET_TYPE = "schedule"
 _SUPPORTED_OP = "update"
 SUPPORTED_AFTER_KEYS = ("valid_from", "slot_bitmap", "teacher_id")
 
+#: 「取消某次」是另一条组合：scope=once + op=delete + after.date
+SUPPORTED_CANCEL_KIND = "cancel_once"
+
 
 def change_kind(scope: str, op: str, after: dict) -> str | None:
     """(scope, op, after) → 变更种类；不支持的组合返回 None（由调用方报 400/ValueError）。
@@ -63,11 +66,15 @@ def change_kind(scope: str, op: str, after: dict) -> str | None:
     （create/update/delete），加新值就要改表；而「改什么」本来就写在 after 里。
     键集合必须**恰好等于**某一个受支持键，不允许混填（混填无法定义语义）。
     """
-    if scope != "permanent" or op != "update":
-        return None
     keys = set(after) if isinstance(after, dict) else set()
-    if len(keys) == 1 and next(iter(keys)) in SUPPORTED_AFTER_KEYS:
-        return next(iter(keys))
+    if len(keys) != 1:
+        return None
+    key = next(iter(keys))
+    if scope == "permanent" and op == "update" and key in SUPPORTED_AFTER_KEYS:
+        return key
+    # 取消某次：一次性、删（落 schedule_exceptions 的 cancel）
+    if scope == "once" and op == "delete" and key == "date":
+        return "cancel_once"
     return None
 
 
@@ -380,6 +387,7 @@ def validate_apply(
     kind = change_kind("permanent", "update", after)
     if kind is None:
         raise ValueError(f"不支持的变更组合：after 键 {sorted(after)}")
+    _validate_ceremony = None  # 占位：保持下面分支结构清晰
 
     new_valid_from = (
         after["valid_from"] if kind == "valid_from" else target_row["valid_from"]
@@ -442,6 +450,46 @@ def validate_apply(
 # ---------------------------------------------------------------------------
 
 
+def validate_cancel_once(
+    conn: sqlite3.Connection, org_id: str, target_row: sqlite3.Row, iso: str, cfg
+) -> list[str]:
+    """校验「取消某次」：日期在有效期内、当天确实有课、当天没有已生效的例外。
+
+    取消只**减少**占用，不可能制造新冲突 —— 所以不跑 hard_violations。
+    返回人话错误列表（空 = 通过）。
+    """
+    problems: list[str] = []
+    if not (target_row["valid_from"] <= iso <= target_row["valid_to"]):
+        problems.append(
+            f"{iso} 不在该日程的有效期内（{target_row['valid_from']} ~ {target_row['valid_to']}）"
+        )
+        return problems
+
+    from . import b9_kernels as B9
+
+    existing = B9.find_active(conn, org_id, target_row["id"], iso)
+    if existing is not None:
+        problems.append(f"{iso} 已经有一条临时调整（{existing['mode']}），请先撤销后再提议")
+        return problems
+
+    terms = load_terms(conn, org_id)
+    exceptions = load_exceptions(conn, org_id)
+    days = expand_periodic(
+        target_row["week_parity"],
+        hex_to_mask(target_row["slot_bitmap"]),
+        target_row["valid_from"],
+        target_row["valid_to"],
+        cfg,
+        terms,
+        date.fromisoformat(iso),
+        date.fromisoformat(iso),
+        exceptions,
+    )
+    if not days:
+        problems.append(f"{iso} 这天本来就没有这门课（可能被放假/调休/既有例外取消了）")
+    return problems
+
+
 def apply_change(conn: sqlite3.Connection, req: sqlite3.Row) -> dict:
     """落库：仅当 target_type='schedule' + op='update' 时改 valid_from 一列。
 
@@ -449,9 +497,9 @@ def apply_change(conn: sqlite3.Connection, req: sqlite3.Row) -> dict:
     （供 change_events.detail_json 审计）。**不 commit**——由 approve handler
     在同一事务里 commit，保证「校验→落库→转 applied→记事件」原子。
     """
-    if req["target_type"] != _SUPPORTED_TARGET_TYPE or req["op"] != _SUPPORTED_OP:
+    if req["target_type"] != _SUPPORTED_TARGET_TYPE or req["op"] not in ("update", "delete"):
         raise ValueError(
-            f"apply_change 只支持 target_type='schedule'+op='update'，"
+            f"apply_change 只支持 target_type='schedule' + op∈{{update,delete}}，"
             f"收到 target_type={req['target_type']!r} op={req['op']!r}"
         )
     payload = request_payload(req)
@@ -474,6 +522,16 @@ def apply_change(conn: sqlite3.Connection, req: sqlite3.Row) -> dict:
             "UPDATE schedule_periodic SET valid_from = ? WHERE schedule_id = ?",
             (after["valid_from"], target_id),
         )
+    elif kind == "cancel_once":
+        # 走 b9.create(commit=False)：例外必须与「改状态 + 记事件」在同一事务里，
+        # 否则失败回滚时例外已经落库 → 用户看到 409 但数据已改（半写入）。
+        from . import b9_kernels as B9
+
+        exception_id = B9.create(
+            conn, req["org_id"], target_id, after["date"], "cancel",
+            None, "审批通过：取消本次", commit=False,
+        )
+        return {"date": after["date"], "exception_id": exception_id, "mode": "cancel"}
     elif kind == "teacher_id":
         # 🔴 不走 schedules._write_links：它按「新建」语义整组重写并 commit，
         #    这里只需要换 teacher 一行，且**不能 commit**（审批事务原子性）。
