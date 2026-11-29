@@ -53,7 +53,7 @@ from .http_api import ApiError
 #: 组合 → after 的**唯一键**；apply_change / validate_apply 都按这个键分派。
 _SUPPORTED_TARGET_TYPE = "schedule"
 _SUPPORTED_OP = "update"
-SUPPORTED_AFTER_KEYS = ("valid_from", "slot_bitmap")
+SUPPORTED_AFTER_KEYS = ("valid_from", "slot_bitmap", "teacher_id")
 
 
 def change_kind(scope: str, op: str, after: dict) -> str | None:
@@ -285,12 +285,76 @@ def capture_before(conn: sqlite3.Connection, target_row: sqlite3.Row) -> dict:
         "valid_to": target_row["valid_to"],
         # 改节次要用它做「竞态覆盖」比对与审批页 diff
         "slot_bitmap": target_row["slot_bitmap"],
+        # 换教师：记下当时在任的老师（视图里没有这一列，单独查）
+        "teacher_ids": sorted(
+            r["object_id"]
+            for r in conn.execute(
+                "SELECT object_id FROM schedule_participants"
+                " WHERE schedule_id = ? AND role = 'teacher'",
+                (target_row["id"],),
+            ).fetchall()
+        ),
     }
 
 
 # ---------------------------------------------------------------------------
 # 批准时重跑硬约束（本卡最核心的一条）
 # ---------------------------------------------------------------------------
+
+
+def current_change_field(conn: sqlite3.Connection, target_row, kind: str):
+    """竞态比对时「当前值」取哪一列（按变更种类）。
+
+    必须在同一处定义：拿错列会把「没被改动」判成「被改动」，
+    表现为「同一条请求永远批不了」。
+    """
+    if kind == "teacher_id":
+        return sorted(
+            r["object_id"]
+            for r in conn.execute(
+                "SELECT object_id FROM schedule_participants"
+                " WHERE schedule_id = ? AND role = 'teacher'",
+                (target_row["id"],),
+            ).fetchall()
+        )
+    return target_row[kind]
+
+
+def teacher_in_schedule_groups(
+    conn: sqlite3.Connection, org_id: str, target_id: str, teacher_object_id: str
+) -> bool:
+    """新教师是否「在这条日程所属组的范围内」。
+
+    判据 = ① 教师落在该日程某个目标组的 descendants 里；或
+          ② 教师在该组上有 group_roles 授权。
+    🔴 为什么必须有 ②：教师**不挂 object_edges**（P0-1 铁律，只走 group_roles），
+       只按闭包判会让「换教师」永远 400 —— 一个合法操作变成不可用。
+       （这条与 C2 的可见集合同一处理，docs/06 §9 统一记录。）
+    """
+    groups = [
+        r["object_id"]
+        for r in conn.execute(
+            "SELECT object_id FROM schedule_participants"
+            " WHERE schedule_id = ? AND role = 'target'",
+            (target_id,),
+        ).fetchall()
+    ]
+    if not groups:
+        return False
+    placeholders = ",".join("?" * len(groups))
+    hit = conn.execute(
+        f"SELECT 1 FROM object_edges WHERE ancestor_id IN ({placeholders})"
+        f"  AND descendant_id = ? LIMIT 1",
+        (*groups, teacher_object_id),
+    ).fetchone()
+    if hit is not None:
+        return True
+    hit = conn.execute(
+        f"SELECT 1 FROM group_roles gr JOIN users u ON u.id = gr.user_id"
+        f" WHERE gr.group_id IN ({placeholders}) AND u.object_id = ? LIMIT 1",
+        (*groups, teacher_object_id),
+    ).fetchone()
+    return hit is not None
 
 
 def validate_apply(
@@ -324,6 +388,7 @@ def validate_apply(
         hex_to_mask(after["slot_bitmap"]) if kind == "slot_bitmap"
         else hex_to_mask(target_row["slot_bitmap"])
     )
+    # 换教师：参与人变了，但「占哪些节」没变 —— 展开照旧，冲突方是新教师自己的课。
     d_from = date.fromisoformat(new_valid_from)
     d_to = date.fromisoformat(target_row["valid_to"])
     terms = load_terms(conn, org_id)
@@ -353,6 +418,17 @@ def validate_apply(
     ctx = build_context(conn, org_id, entries, cfg=cfg)
 
     people, resources = related_objects(conn, target_row["id"])
+    if kind == "teacher_id":
+        # 换教师后，冲突要按**新教师**的占用算：把旧教师从参与人里去掉、加上新教师。
+        old_teachers = {
+            r["object_id"]
+            for r in conn.execute(
+                "SELECT object_id FROM schedule_participants"
+                " WHERE schedule_id = ? AND role = 'teacher'",
+                (target_row["id"],),
+            ).fetchall()
+        }
+        people = [p for p in people if p not in old_teachers] + [after["teacher_id"]]
     involved = list(dict.fromkeys(people + resources))
 
     problems: list[str] = []
@@ -397,6 +473,18 @@ def apply_change(conn: sqlite3.Connection, req: sqlite3.Row) -> dict:
         conn.execute(
             "UPDATE schedule_periodic SET valid_from = ? WHERE schedule_id = ?",
             (after["valid_from"], target_id),
+        )
+    elif kind == "teacher_id":
+        # 🔴 不走 schedules._write_links：它按「新建」语义整组重写并 commit，
+        #    这里只需要换 teacher 一行，且**不能 commit**（审批事务原子性）。
+        conn.execute(
+            "DELETE FROM schedule_participants WHERE schedule_id = ? AND role = 'teacher'",
+            (target_id,),
+        )
+        conn.execute(
+            "INSERT INTO schedule_participants (schedule_id, object_id, role)"
+            " VALUES (?, ?, 'teacher')",
+            (target_id, after["teacher_id"]),
         )
     else:  # slot_bitmap
         conn.execute(

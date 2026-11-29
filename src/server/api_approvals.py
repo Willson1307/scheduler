@@ -43,6 +43,24 @@ from .http_api import ApiError, json_body
 # ---------------------------------------------------------------------------
 
 
+def _require_teacher_in_scope(conn, org_id: str, target_id: str, teacher_id) -> str:
+    """校验「新教师」：① 是本组织的 user 对象；② 在日程所属组的范围内。
+
+    ②的口径 = 闭包 ∪ 组上已授权账号（教师不挂 object_edges，只按闭包会永远 400）。
+    """
+    if not isinstance(teacher_id, str) or not teacher_id.strip():
+        raise ApiError(400, "缺少 payload.after.teacher_id（换成哪位教师）")
+    tid = teacher_id.strip()
+    row = conn.execute(
+        "SELECT kind FROM objects WHERE id = ? AND org_id = ?", (tid, org_id)
+    ).fetchone()
+    if row is None or row["kind"] != "user":
+        raise ApiError(400, "新教师不存在或不属于本组织（不能把课排给外校老师）")
+    if not K.teacher_in_schedule_groups(conn, org_id, target_id, tid):
+        raise ApiError(400, "该教师不在本组，请先在该组授权")
+    return tid
+
+
 @auth.require_auth
 def submit_request(method, path, query, body, headers, context=None):
     """POST /api/approvals
@@ -84,6 +102,9 @@ def submit_request(method, path, query, body, headers, context=None):
     new_valid_from = None
     if kind == "slot_bitmap":
         after = {"slot_bitmap": K.parse_week_mask(after.get("slot_bitmap"))}
+    elif kind == "teacher_id":
+        # 教师的存在性/范围要看库，放到 load_target 之后校验（见 _require_teacher_in_scope）
+        after = {"teacher_id": after.get("teacher_id")}
     else:
         new_valid_from = B9.parse_date(after.get("valid_from"))  # 严格 YYYY-MM-DD
         after = {"valid_from": new_valid_from}
@@ -110,6 +131,11 @@ def submit_request(method, path, query, body, headers, context=None):
                 f"区间倒置：新起始日 {new_valid_from} 晚于目标结束日"
                 f" {target['valid_to']}（须满足 valid_from <= valid_to）",
             )
+
+        if kind == "teacher_id":
+            after = {"teacher_id": _require_teacher_in_scope(
+                conn, org_id, target_id.strip(), after.get("teacher_id")
+            )}
 
         before = K.capture_before(conn, target)
         payload_json = json.dumps({"before": before, "after": after}, ensure_ascii=False)
@@ -251,9 +277,15 @@ def approve_request(method, path, query, body, headers, context=None):
         #    第二条必须 409，不能静默覆盖第一条的落库结果。以提交时抓的
         #    before 快照为凭：目标当前 valid_from 已不是提议时记录的
         #    before.valid_from → 数据被他人改动 → 409「请重新提议」，零写入。
+        if kind == "teacher_id":
+            after = {"teacher_id": _require_teacher_in_scope(
+                conn, req["org_id"], req["target_id"], after.get("teacher_id")
+            )}
         before = K.request_payload(req)["before"]
-        # 按变更种类比对「提交时抓的那一列」：改节次比 slot_bitmap，改期比 valid_from。
-        if target[kind] != before.get(kind):
+        # 按变更种类比对「提交时抓的那一列」：改期比 valid_from、改节次比 slot_bitmap、
+        # 换教师比当时在任的老师集合（取错列会把「没被改动」判成「被改动」）。
+        field = "teacher_ids" if kind == "teacher_id" else kind
+        if K.current_change_field(conn, target, kind) != before.get(field):
             raise ApiError(409, "数据已被他人改动，请重新提议")
 
         slot_cfg = B9.load_slot_config(conn, req["org_id"])
