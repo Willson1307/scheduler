@@ -648,6 +648,37 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 
 ---
 
+## 15. POST /api/import/csv（2026-11-28 补记，卡 import-ui）
+
+> 该接口 2026-11 就已合进 `main`，但契约文档一直缺条目（违反 R12.8）。
+> 本节按**代码实际行为**补记，不改任何一行实现；与实现不符时以代码为准。
+
+请求体有两种形态，**都走同一个入口**：
+
+| 形态 | 请求体 | dry_run 来源 |
+|---|---|---|
+| A（契约形态） | `{"csv": "<CSV 全文>", "dry_run": true\|false}` | 请求体字段 |
+| B（兜底形态） | CSV 原文**字节**，`Content-Type: text/csv`（老师把 Excel 导出的 .csv 直接 POST） | query `?dry_run=`，缺省 `true` |
+
+| 项 | 内容 |
+|---|---|
+| 鉴权 | `@require_auth`；未登录 **401** |
+| 权限 | 仅 **own** 档可导入（`b_import_kernels.require_import_level`）。教师天花板是 `propose`，因此教师**永远 403**——导入是批量直接写库，允许 propose 走这条路等于给审批流开后门，⛔ 不得以「方便老师试用」放宽 |
+| 组织隔离 | `K.resolve_authorized_org` 定组与 org；跨组织 **403**（不是空集合） |
+| 编码 | 先 `utf-8-sig`，失败退 `gb18030`；仍失败 → **400** `{"error":"CSV 编码既不是 UTF-8 也不是 GB18030，无法解析"}`（扁平错误体；`.xlsx` 原件过不了这一步） |
+| 必填列 | 班级、教师、课程、星期、开始节次（缺任一 → 400，回显缺了哪几列） |
+| 可选列 | 持续节次、教室、生效起始、生效结束、周次 |
+| 未知列 | **400 并回显列名**（不静默忽略） |
+| 上限 | 请求体 **1MB**（`http_api.MAX_BODY_BYTES`，超限 **413**，此时服务端不读请求体直接断连）；数据行 **2000**（超限 400，报 `line` = MAX_ROWS+2） |
+| dry_run 语义 | 缺省 **true**：只预检、库内 0 条新增（实现是库副本上跑完再丢）。写库必须显式 `false` |
+| 成功响应 | `200 {"ok":true,"dry_run":bool,"imported":N,"errors":[],"encoding":"utf-8-sig"\|"gb18030","conflicts":{"count":N,"from":"YYYY-MM-DD","to":"YYYY-MM-DD","advisory"?}}` |
+| 行错误响应 | `400 {"ok":false,"dry_run":bool,"imported":0,"errors":[{"line":N,"message":"..."}],"encoding":"..."}` —— **任一行错就列全部错误行**，一条不漏；库内 0 条新增 |
+| ⚠️ 冲突统计口径 | 统计区间超过 **62 天**自动截断，附 `conflicts.advisory`。学校导整学期时，`count` 是**截断过**的数，不能说成全学期 |
+| ⚠️ 前端须适配 | 400 有**两种形状**（编码错 `{"error":...}` / 行错 `{"ok":false,"errors":[...]}`），只用一种解析会丢行号 |
+| 落库路径 | `b_import_kernels.write_rows` → 领域层 `create_periodic`，与手工录入逐字段同路径（不走旁路写库） |
+
+---
+
 ## 变更记录
 
 | 日期 | 变更 | 谁改的 |
@@ -658,3 +689,4 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-10-27 | §5 新增 `activity_window`（一次性活动窗口哨兵，§12.3 非破坏性加字段，不动既有字段）；`deploy/trial_ready.py` ③ 同步把它当硬判据 | 审查方（待队长在群里说明） |
 | 2026-11-13 | **新增 §13 组织公告**（`GET\|POST\|DELETE /api/announcements`，卡 rTVvb8）：每组织恒一条（upsert）、`own` 档可写、组织隔离、`announcement: null` 语义、`already_inactive` 幂等、`body_md` 原样不转义。纯追加，§1–§12 未改 | 队长（AI 辅助） |
 | 2026-11-15 | **新增 §14 审批流读取侧可见性**（卡 rRK0Q5）：`GET /api/approvals` 与 `GET /api/approvals/events` 补可见性口径——本人或档位严格高于提出人（与只批下级同源），修复教师B 能看到教师A 改课申请的读取侧越权。纯追加，接口签名与响应结构未改 | 后端（张晋嘉，AI 辅助） |
+| 2026-11-28 | **新增 §15 `POST /api/import/csv`**（卡 import-ui）：接口 2026-11 就合进 `main` 但契约缺条目，本次按代码实际行为补记（两形态请求体 / 仅 own 档 / 1MB+2000 行上限 / dry_run 缺省 true / 400 两种错误形状 / 62 天截断 advisory）。纯追加，实现一行未改；同批给 doctor 白名单补登记该路由 | 队长（AI 辅助） |
