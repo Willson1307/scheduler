@@ -127,7 +127,7 @@ from scheduler.seeds import seed_demo  # noqa: E402
 #: 2026-11-28（卡 import-ui）：后端 /api/import/csv 早已可用，但页面上没有入口
 #:    ——「学校用不起来」的真因是这一条。新增「批量导入」区块（默认只预检），
 #:    改了 app.js 与 index.html，三处 ?v= 一起到 **20261222**。
-ASSET_VERSION = "20270103"
+ASSET_VERSION = "20270104"
 
 #: 产品版本（**给人看**：关于弹层 / 材料 / 答辩口径）。
 #:

@@ -3246,6 +3246,14 @@ function renderRequestItem(req) {
   if (approver) meta.push('处理人 ' + approver);
   if (meta.length) li.appendChild(el('div', { cls: 'mt', text: meta.join(' · ') }));
 
+  // 审计轨迹（D2）：每条请求都能看「谁提的 / 谁批的 / 什么时候 / 前后值」。
+  // 可见性由后端 can_view_request 决定（本人或档位严格高于提出人），前端不做过滤。
+  const auditBtn = el('button', { attrs: { type: 'button' }, text: '审计轨迹' });
+  auditBtn.addEventListener('click', function () {
+    openAuditTrail(str(req, 'id', '') || str(req, 'request_id', ''));
+  });
+  li.appendChild(auditBtn);
+
   // 动作按钮（按 reqActions 决定；终态不出按钮）
   const acts = reqActions(req);
   if (acts.length) {
@@ -6222,3 +6230,78 @@ function bindUsers() {
 }
 
 document.addEventListener('DOMContentLoaded', bindUsers);
+
+
+/* =============================================================================
+ * 18. 审批审计轨迹（2026-11-29 卡 D2）
+ * -----------------------------------------------------------------------------
+ * 后端 `GET /api/approvals/events?id=` 早就有了，但前端一直没铺 UI（代码注释写着
+ * 「本卡不铺 UI」）—— 结果是「审批流可审计」这件事只存在于接口里，评审看不到。
+ *
+ * 🔴 可见性由后端 `can_view_request` 决定（本人或档位严格高于提出人），
+ *    前端**不做过滤**：多做一层就是第二套判据，迟早和后端不一致。
+ * 🔴 全程 el()/textContent，禁止 innerHTML（detail 是外部 JSON）。
+ * ========================================================================== */
+
+const AUDIT_ACTION_CN = {
+  submit: '提交',
+  approve: '同意',
+  reject: '拒绝',
+  withdraw: '撤回',
+  apply: '落库生效',
+  fail: '处理失败',
+};
+
+function auditDetailText(detail) {
+  if (!detail || typeof detail !== 'object') return '';
+  const parts = [];
+  Object.keys(detail).forEach(function (k) {
+    const v = detail[k];
+    parts.push(k + '=' + (v === null || v === undefined ? '—' : String(v)));
+  });
+  return parts.join('，');
+}
+
+async function openAuditTrail(requestId) {
+  if (!requestId) return;
+  const refs = modalOverlay();
+  const box = refs.box;
+  box.appendChild(el('h3', { text: '审计轨迹' }));
+  box.appendChild(el('p', { cls: 'note', text: '请求 ' + requestId }));
+
+  const body = el('div');
+  body.appendChild(el('p', { cls: 'note', text: '加载中…' }));
+  box.appendChild(body);
+
+  const close = el('button', { attrs: { type: 'button' }, text: '关闭' });
+  close.addEventListener('click', function () { closeModal(refs.ov); });
+  box.appendChild(close);
+
+  try {
+    const res = await apiGet('/api/approvals/events', withGroup({ id: requestId }));
+    clear(body);
+    const events = arr(res, 'events');
+    if (!events.length) {
+      body.appendChild(el('p', { cls: 'note', text: '没有轨迹记录。' }));
+      return;
+    }
+    const ul = el('ul');
+    events.forEach(function (ev) {
+      const action = str(ev, 'action', '');
+      const when = str(ev, 'at', '');
+      const actor = str(ev, 'actor_id', '');
+      ul.appendChild(el('li', {
+        text: when + ' · ' + (AUDIT_ACTION_CN[action] || action || '（未知动作）') + ' · ' + actor,
+      }));
+      const detail = auditDetailText(ev && ev.detail);
+      if (detail) ul.appendChild(el('li', { cls: 'note', text: '　' + detail }));
+    });
+    body.appendChild(ul);
+  } catch (e) {
+    clear(body);
+    body.appendChild(el('p', {
+      cls: 'banner error',
+      text: '轨迹读取失败：' + ((e && e.message) ? e.message : String(e)),
+    }));
+  }
+}
