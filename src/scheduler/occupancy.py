@@ -782,6 +782,44 @@ def build_occupancy(
     rows = conn.execute(
         "SELECT * FROM v_schedule_full WHERE org_id = ?", (org_id,)
     ).fetchall()
+
+    # E3：把原先「每条日程 2 次 + 每个对象 1 次 + 每个组 1 次」的四处 N+1
+    # 收敛成 4 条组织级批量查询。全部带 org/id 过滤，不跨组织取数据。
+    parts: dict[str, list[tuple[str, str]]] = {}
+    for p in conn.execute(
+        "SELECT sp.schedule_id AS sid, sp.object_id AS oid, sp.role AS role"
+        " FROM schedule_participants sp JOIN schedules s ON s.id = sp.schedule_id"
+        " WHERE s.org_id = ?",
+        (org_id,),
+    ).fetchall():
+        parts.setdefault(p["sid"], []).append((p["oid"], p["role"]))
+    for res in conn.execute(
+        "SELECT sr.schedule_id AS sid, sr.resource_id AS oid"
+        " FROM schedule_resources sr JOIN schedules s ON s.id = sr.schedule_id"
+        " WHERE s.org_id = ?",
+        (org_id,),
+    ).fetchall():
+        parts.setdefault(res["sid"], []).append((res["oid"], "resource"))
+
+    kinds: dict[str, str] = {}
+    all_oids = {oid for links in parts.values() for oid, _role in links}
+    if all_oids:
+        ph = ",".join("?" * len(all_oids))
+        for o in conn.execute(f"SELECT id, kind FROM objects WHERE id IN ({ph})", tuple(all_oids)):
+            kinds[o["id"]] = o["kind"]
+
+    members: dict[str, list[str]] = {}
+    if expand_groups:
+        group_ids = [oid for oid, kind in kinds.items() if kind == "group"]
+        if group_ids:
+            ph = ",".join("?" * len(group_ids))
+            for e in conn.execute(
+                f"SELECT ancestor_id, descendant_id FROM object_edges"
+                f" WHERE depth > 0 AND ancestor_id IN ({ph})",
+                tuple(group_ids),
+            ):
+                members.setdefault(e["ancestor_id"], []).append(e["descendant_id"])
+
     for r in rows:
         local: list[ExpansionIssue] = []
         if r["kind"] == "periodic":
@@ -819,16 +857,7 @@ def build_occupancy(
         if not days:
             continue
 
-        links: list[tuple[str, str]] = []
-        for p in conn.execute(
-            "SELECT object_id, role FROM schedule_participants WHERE schedule_id = ?",
-            (r["id"],),
-        ).fetchall():
-            links.append((p["object_id"], p["role"]))
-        for res in conn.execute(
-            "SELECT resource_id FROM schedule_resources WHERE schedule_id = ?", (r["id"],)
-        ).fetchall():
-            links.append((res["resource_id"], "resource"))
+        links: list[tuple[str, str]] = list(parts.get(r["id"], ()))
 
         # 组作为参与者时：既保留组自身（两个活动都占用同一班级能一次命中），
         # 也展开为其下所有成员（这样"给高一(3)班排课"会占用该班每个学生的
@@ -839,17 +868,11 @@ def build_occupancy(
         #    可传 expand_groups=False 只做组级与教师/教室级检测。
         expanded: list[tuple[str, str]] = []
         for oid, role in links:
-            kind_row = conn.execute(
-                "SELECT kind FROM objects WHERE id = ?", (oid,)
-            ).fetchone()
-            is_group = bool(kind_row and kind_row["kind"] == "group")
+            is_group = kinds.get(oid) == "group"
             expanded.append((oid, role))
             if is_group and expand_groups:
-                for member in conn.execute(
-                    "SELECT descendant_id FROM object_edges WHERE ancestor_id = ? AND depth > 0",
-                    (oid,),
-                ).fetchall():
-                    expanded.append((member["descendant_id"], role))
+                for member in members.get(oid, ()):
+                    expanded.append((member, role))
 
         for d, mask in days.items():
             if not (date_from <= d <= date_to):
