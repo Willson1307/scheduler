@@ -17,7 +17,7 @@
 <title>时之交响 TimeSymphony · 课表与活动调度</title>
 <!-- 标签页图标：相对路径 + 同一版本号（与 app.js 一起被 ASSET_VERSION 驱动）。
      带 type="image/svg+xml" 让浏览器直接按 SVG 解析，不必靠嗅探。 -->
-<link rel="icon" type="image/png" href="favicon.png?v=20261222">
+<link rel="icon" type="image/png" href="favicon.png?v=20261225">
 <style>
   /* ===== 设计令牌：集中在此，页面其余处只引用变量 =====
      中文学术风格：白底、深蓝主色、红色系标冲突；无动画（现场投影可能不稳）。 */
@@ -1386,6 +1386,161 @@
     </details>
   </section>
 
+<!-- ---------- 导入对象（POST /api/import/objects，2026-11-29 卡 P0-1） ----------
+     🔴 顺序即契约：班级 → 教师 → 学生 → 场地。选错顺序后端会回「依赖不存在」
+        并指行号（不会自动建上级：一个错别字就会多出一个垃圾班级，事后只能人工清）。
+     🔴 权限不由前端推：只有 own 档能导（教师天花板 propose → 后端 403），
+        按钮一律可点，被拒就如实显示 403 原文（AGENTS §8 第 7 条）。
+     🔴 初始口令只出现一次：教师导完立刻渲染并提示「现在保存」，关掉就看不到了。 -->
+  <section id="secObjImport">
+    <div class="sec-head">
+      <h2>导入对象与名单 <span class="hint">班级 → 教师 → 学生 → 场地（按这个顺序导）</span></h2>
+      <span id="objSum" class="fold-state">尚未导入</span>
+    </div>
+    <div id="objErr" class="banner error" role="alert" aria-live="assertive" hidden></div>
+    <details id="objDetails" class="fold">
+      <summary>展开导入表单</summary>
+      <div class="slot-form">
+        <div class="field">
+          <label for="objType">导入类型</label>
+          <select id="objType">
+            <option value="classes">班级（名称、上级）</option>
+            <option value="teachers">教师（姓名、登录名、所属组）</option>
+            <option value="students">学生（姓名、班级）</option>
+            <option value="resources">场地（名称、资源类型、容量）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="objFile">选择 CSV 文件</label>
+          <input id="objFile" type="file" accept=".csv,text/csv">
+        </div>
+        <div class="field">
+          <label for="objCommit">写入模式</label>
+          <label><input id="objCommit" type="checkbox"> 确认写入数据库（不勾＝只预检）</label>
+        </div>
+        <div class="field">
+          <label>&nbsp;</label>
+          <button id="objTplBtn" type="button">下载模板</button>
+          <button id="objBtn" class="primary" type="button">开始导入</button>
+        </div>
+      </div>
+      <p class="note">模板里以 # 开头的行是取值说明，导入时自动跳过，可以整段保留。
+        上级 / 班级必须已在系统里（不会自动创建）；同名同父已存在会跳过并计数。
+        一次最多 2000 行、文件不超过 1MB；.xlsx 请先「另存为 CSV」。</p>
+      <div id="objBox"><div class="empty">尚未导入。</div></div>
+    </details>
+  </section>
+
+<!-- ---------- 学期 / 作息 / 日历（2026-11-29 卡 P1-1） ----------
+     🔴 顺序也是契约：先建学期（决定「这周算第几周」）→ 再改作息（决定
+        每一节几点到几点）→ 最后标放假与调休。前两步没有数据时，
+        课表本身就没有意义（没有学期 = 算不出周次与单双周）。
+     🔴 只有 own 档能改（教师天花板 propose → 403）；读也走组授权，
+        跨组织是 403 而不是空列表。按钮不按权限灰，被拒如实显示后端原文。
+     🔴 调休不是「放假的一种」：它要指明按周几的课表上课（as_of）。
+        同一天既放假又调休会互相矛盾，后端 409，前端不替用户合并。 -->
+  <section id="secTerm">
+    <div class="sec-head">
+      <h2>学期 · 作息 · 日历 <span class="hint">换学校先做这三件事；改作息会影响已排课的时间显示</span></h2>
+      <span id="termSum" class="fold-state">尚未加载</span>
+    </div>
+    <div id="termErr" class="banner error" role="alert" aria-live="assertive" hidden></div>
+    <details id="termDetails" class="fold">
+      <summary>展开配置</summary>
+
+      <h3>① 学期</h3>
+      <div class="slot-form">
+        <div class="field">
+          <label for="termName">名称</label>
+          <input id="termName" type="text" placeholder="2026-2027 第一学期" maxlength="64">
+        </div>
+        <div class="field">
+          <label for="termStart">起始日期</label>
+          <input id="termStart" type="date">
+        </div>
+        <div class="field">
+          <label for="termEnd">结束日期</label>
+          <input id="termEnd" type="date">
+        </div>
+        <div class="field">
+          <label for="termParity">第 1 周是</label>
+          <select id="termParity">
+            <option value="1">单周</option>
+            <option value="2">双周</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>&nbsp;</label>
+          <button id="termBtn" class="primary" type="button">保存学期</button>
+        </div>
+      </div>
+      <p class="note">同名学期或与已有学期时间重叠会被拒绝（409）：直接覆盖会让已排的课悄悄挂到错误的学期上。</p>
+      <div id="termList"><div class="empty">尚未加载学期。</div></div>
+
+      <h3>② 作息（每一节几点到几点）</h3>
+      <div class="slot-form">
+        <div class="field">
+          <label for="psDow">周几</label>
+          <select id="psDow">
+            <option value="1">周一</option><option value="2">周二</option><option value="3">周三</option>
+            <option value="4">周四</option><option value="5">周五</option><option value="6">周六</option>
+            <option value="7">周日</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="psIdx">第几节</label>
+          <input id="psIdx" type="number" min="1" max="16" value="1">
+        </div>
+        <div class="field">
+          <label for="psStart">开始</label>
+          <input id="psStart" type="time" value="08:00">
+        </div>
+        <div class="field">
+          <label for="psEnd">结束</label>
+          <input id="psEnd" type="time" value="08:45">
+        </div>
+        <div class="field">
+          <label for="psEnabled">状态</label>
+          <label><input id="psEnabled" type="checkbox" checked> 该节启用</label>
+        </div>
+        <div class="field">
+          <label>&nbsp;</label>
+          <button id="psBtn" class="primary" type="button">保存这一节</button>
+        </div>
+      </div>
+      <div id="psList"><div class="empty">尚未加载作息。</div></div>
+
+      <h3>③ 放假 / 调休</h3>
+      <div class="slot-form">
+        <div class="field">
+          <label for="calDate">日期</label>
+          <input id="calDate" type="date">
+        </div>
+        <div class="field">
+          <label for="calKind">类型</label>
+          <select id="calKind">
+            <option value="holiday">放假（当天不上课）</option>
+            <option value="makeup">调休（当天按某天的课表上课）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="calDow">调休按周几</label>
+          <select id="calDow">
+            <option value="1">周一</option><option value="2">周二</option><option value="3">周三</option>
+            <option value="4">周四</option><option value="5">周五</option><option value="6">周六</option>
+            <option value="7">周日</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>&nbsp;</label>
+          <button id="calBtn" class="primary" type="button">保存</button>
+        </div>
+      </div>
+      <p class="note">同一天不能既放假又调休（会互相矛盾，后端 409）。调休请选「按周几」——例如周日调休按周一上课。</p>
+      <div id="calList"><div class="empty">尚未加载日历设置。</div></div>
+    </details>
+  </section>
+
 <section id="secResult">
     <h2>消解结果 <span class="hint">消解前后对比</span>
       <span id="resSum" class="fold-state">尚未执行消解</span></h2>
@@ -1530,7 +1685,7 @@
 <!-- 版本号唯一来源 = src/server/config.py 的 ASSET_VERSION；本文件三处 ?v= 必须与它一致。
      版本沿革写在 config.py 的注释里（服务端文件，不会随页面下发）。
      ⛔ 不要在这里记流水：这是 HTML 注释，闭合符写错一行就会整段漏到页面上（2026-11-13 已踩过）。 -->
-<script src="brand-icon.js?v=20261222"></script>
-<script src="app.js?v=20261222"></script>
+<script src="brand-icon.js?v=20261225"></script>
+<script src="app.js?v=20261225"></script>
 </body>
 </html>

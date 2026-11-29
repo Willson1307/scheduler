@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS objects (
     kind          TEXT NOT NULL CHECK (kind IN ('group', 'user', 'resource')),
     name          TEXT NOT NULL,
     capacity      INTEGER,                       -- 仅 resource 有意义（容纳人数）
+    resource_type TEXT,                          -- 仅 resource 有意义（普通教室/实验室…）
     is_root       INTEGER NOT NULL DEFAULT 0 CHECK (is_root IN (0, 1)),
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );

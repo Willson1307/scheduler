@@ -3577,6 +3577,55 @@ async function querySlots() {
  *      看到「网络错误」，永远想不到是文件大小。
  * ========================================================================== */
 
+/** 每批发送的数据行数。必须 < 服务端 MAX_ROWS(2000)：留出表头与偏移余量。 */
+const BATCH_ROWS = 1500;
+
+/**
+ * 按行把 CSV 切成多批（P0-3）。
+ *
+ * 🔴 全程在**字节层**切（只在 0x0A 处断行），绝不先 decode：
+ *    UTF-8 与 GB18030 都是 ASCII 兼容的，换行字节永远是 0x0A；
+ *    而一旦先 decode 成字符串，GB18030 就救不回来了（同 10.8b 的理由）。
+ * 每批都带上原文件表头，所以服务端每批都能独立解析、独立报行号。
+ *
+ * ⚠️ 已知限制：字段内部含换行（引号包裹的多行单元格）会被切断。
+ *    课表 CSV 没有这种数据；真遇到时服务端会以「行错误 + 行号」报出来，不会静默。
+ */
+function csvBatches(buf, batchRows) {
+  const size = batchRows || BATCH_ROWS;
+  const u8 = new Uint8Array(buf);
+  const lineEnds = [];      // 每行的 [起, 止) 字节下标（止 = 换行符位置，不含）
+  let start = 0;
+  for (let i = 0; i < u8.length; i++) {
+    if (u8[i] === 10) {
+      lineEnds.push([start, i]);
+      start = i + 1;
+    }
+  }
+  if (start < u8.length) lineEnds.push([start, u8.length]);
+  if (lineEnds.length <= 1) return [];   // 只有表头 → 没有数据行
+
+  const header = u8.slice(lineEnds[0][0], lineEnds[0][1]);
+  const totalLines = lineEnds.length - 1;
+  const out = [];
+  for (let i = 1; i < lineEnds.length; i += size) {
+    const end = Math.min(i + size, lineEnds.length);
+    const dataStart = lineEnds[i][0];
+    const dataEnd = lineEnds[end - 1][1];
+    const chunk = new Uint8Array(header.length + 1 + (dataEnd - dataStart));
+    chunk.set(header, 0);
+    chunk[header.length] = 10;
+    chunk.set(u8.slice(dataStart, dataEnd), header.length + 1);
+    out.push({
+      body: chunk,
+      firstLine: i + 1,        // 本批第一行在**原文件**里的物理行号（表头算第 1 行）
+      rows: end - i,
+      totalLines: totalLines,
+    });
+  }
+  return out;
+}
+
 /** 把后端两种错误形状统一成 [{line, message}]。 */
 function importErrorsOf(body, status) {
   const list = (body && Array.isArray(body.errors)) ? body.errors : [];
@@ -3596,6 +3645,26 @@ function renderImportResult(body, dryRun) {
     cls: 'banner ok',
     text: (dryRun ? '预检通过：将导入 ' + n + ' 条' : '导入完成：已写入 ' + n + ' 条') + enc + '。',
   }));
+  const skipped = (body && typeof body.skipped === 'number') ? body.skipped : 0;
+  if (skipped) {
+    box.appendChild(el('p', {
+      cls: 'note',
+      text: '跳过 ' + skipped + ' 条：与已有的行或库中已有日程重复，没有重复写（幂等）。',
+    }));
+  }
+  // 截断不是失败：要告诉用户「还剩多少、从第几行接着导」
+  if (body && body.truncated && body.next_hint) {
+    box.appendChild(el('p', { cls: 'banner error', text: body.next_hint }));
+  }
+  const skips = (body && Array.isArray(body.skips)) ? body.skips : [];
+  if (skips.length) {
+    const sul = el('ul');
+    skips.forEach(function (s) {
+      const line = (s && s.line) ? ('第 ' + s.line + ' 行：') : '';
+      sul.appendChild(el('li', { text: line + ((s && s.message) || '') }));
+    });
+    box.appendChild(sul);
+  }
   const c = body && body.conflicts;
   if (c && typeof c.count === 'number') {
     box.appendChild(el('p', {
@@ -3634,30 +3703,65 @@ async function runImport() {
   btn.disabled = true;
   btn.textContent = dryRun ? '预检中…' : '导入中…';
   setFoldState('impSum', dryRun ? '预检中…' : '导入中…', '');
+  let lastBatch = null;
   try {
     const buf = await file.arrayBuffer();
-    const url = new URL('/api/import/csv', window.location.origin);
-    url.searchParams.set('dry_run', dryRun ? 'true' : 'false');
-    let res;
-    try {
-      res = await fetch(url.toString(), {
-        method: 'POST',
-        headers: authHeaders({ 'Content-Type': 'text/csv', Accept: 'application/json' }),
-        body: buf,
-      });
-    } catch (netErr) {
-      throw new Error('请求被中断：最常见原因是文件超过 1MB（服务端上限），也可能是服务不可达。');
+    const batches = csvBatches(buf);
+    if (!batches.length) {
+      throw new Error('文件里只有表头、没有数据行。');
     }
-    let body = null;
-    try { body = await readBody(res); } catch (parseErr) { body = null; }
-    if (!res.ok) throwHttpError(res, body, !!state.token);   // 401 走统一出口，其余在这里抛
-    renderImportResult(body, dryRun);
-    const n = (body && typeof body.imported === 'number') ? body.imported : 0;
-    setFoldState('impSum', dryRun ? ('预检通过 ' + n + ' 条') : ('已写入 ' + n + ' 条'), 'ok');
+    const totalRows = batches[0].totalLines;
+    let imported = 0;
+    let skipped = 0;
+    const allSkips = [];
+    let lastBody = null;
+    for (let i = 0; i < batches.length; i++) {
+      const b = batches[i];
+      lastBatch = b;
+      const done = (i === 0) ? 0 : (b.firstLine - 2);
+      setFoldState('impSum', '已导入 ' + done + '/' + totalRows + ' 行…', '');
+      btn.textContent = '导入中 ' + (i + 1) + '/' + batches.length + '…';
+      const url = new URL('/api/import/csv', window.location.origin);
+      url.searchParams.set('dry_run', dryRun ? 'true' : 'false');
+      let res;
+      try {
+        res = await fetch(url.toString(), {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'text/csv', Accept: 'application/json' }),
+          body: b.body,
+        });
+      } catch (netErr) {
+        throw new Error('请求被中断：最常见原因是单批数据超过 1MB（服务端上限），也可能是服务不可达。');
+      }
+      let body = null;
+      try { body = await readBody(res); } catch (parseErr) { body = null; }
+      if (!res.ok) throwHttpError(res, body, !!state.token);   // 401 走统一出口，其余在这里抛
+      imported += (body && typeof body.imported === 'number') ? body.imported : 0;
+      skipped += (body && typeof body.skipped === 'number') ? body.skipped : 0;
+      const off = b.firstLine - 2;   // 本批行号 → 原文件行号
+      ((body && Array.isArray(body.skips)) ? body.skips : []).forEach(function (s) {
+        allSkips.push({
+          line: (s && s.line) ? (off + s.line - 1) : 0,
+          message: (s && s.message) || '',
+        });
+      });
+      lastBody = body;
+    }
+    renderImportResult(Object.assign({}, lastBody || {}, {
+      imported: imported,
+      skipped: skipped,
+      skips: allSkips,
+    }), dryRun);
+    setFoldState('impSum', dryRun ? ('预检通过 ' + imported + ' 条') : ('已写入 ' + imported + ' 条'), 'ok');
     openFold('impDetails');
   } catch (e) {
+    // 行号必须换回「原文件」口径：分批后服务端只知道自己那一批的行号
+    const offset = (lastBatch && lastBatch.firstLine) ? (lastBatch.firstLine - 2) : 0;
     const errs = (e && e.status)
-      ? importErrorsOf(e.body, e.status)
+      ? importErrorsOf(e.body, e.status).map(function (it) {
+          if (!it || !it.line || it.line < 2) return it;
+          return { line: offset + it.line - 1, message: it.message };
+        })
       : [{ line: 0, message: (e && e.message) ? e.message : String(e) }];
     showBanner(errBox, '导入未执行：' + errs.length + ' 处问题，原因逐条列在下方。');
     clear(box);
@@ -5259,3 +5363,444 @@ function mountFeatureTips() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+
+/* =============================================================================
+ * 13. 导入对象与名单（POST /api/import/objects，2026-11-29 卡 P0-1）
+ * -----------------------------------------------------------------------------
+ * ⚠️ 分段编号说明：本文件的分段编号已经冲突（两个 11.、两个 12.、两个 10.9），
+ *    本轮**不重编号**（重编号会让 review 分不清「改了哪里」和「只是挪了位置」）。
+ *    新代码一律接在文件末尾，这段用 13. 表示「追加在最后」。
+ *
+ * 为什么单独一条请求、不套 apiPost：同 10.8b —— 发的是 CSV **原始字节**，
+ * 编码（UTF-8 / GB18030）必须由服务端判；前端先 decode 就再也救不回 GB18030。
+ *
+ * 🔴 四条硬约束：
+ *   1. 默认只预检（?dry_run=true）：一次误点就把整校名单灌进正式库，比多点一次贵得多。
+ *   2. 顺序即契约：班级 → 教师 → 学生 → 场地。依赖项不存在时后端回行号，
+ *      前端只负责如实显示，不做任何「自动补一下」的聪明事。
+ *   3. 初始口令只在响应里出现一次：必须当场渲染 + 明确提示「现在保存」。
+ *   4. 被截断（truncated）不是失败：要告诉用户「还剩多少行、从第几行继续」。
+ * ========================================================================== */
+
+/** 后端两种错误形状统一成 [{line, message}]（与 10.8b 的 importErrorsOf 同口径）。 */
+function objImportErrorLines(body, status) {
+  const list = (body && Array.isArray(body.errors)) ? body.errors : [];
+  if (list.length) return list;
+  const msg = extractMessage(body);
+  return [{ line: 0, message: msg || ('HTTP ' + status) }];
+}
+
+/** 结果面板：计数 + 可执行提示 + 跳过提示 + 一次性口令。 */
+function renderObjectImportResult(body, dryRun) {
+  const box = $('objBox');
+  if (!box) return;
+  clear(box);
+  const created = (body && typeof body.created === 'number') ? body.created : 0;
+  const skipped = (body && typeof body.skipped === 'number') ? body.skipped : 0;
+  const grants = (body && typeof body.grants === 'number') ? body.grants : 0;
+  const verb = dryRun ? '预检通过：将新建 ' : '导入完成：已新建 ';
+  let summary = verb + created + ' 个对象';
+  if (skipped) summary += '，跳过 ' + skipped + ' 条（已存在）';
+  if (grants) summary += '，新增授权 ' + grants + ' 条';
+  box.appendChild(el('p', { cls: 'banner ok', text: summary + '。' }));
+
+  // 截断：必须给「从第几行继续」，只说「超限」等于让用户自己猜
+  if (body && body.truncated && body.next_hint) {
+    box.appendChild(el('p', { cls: 'banner error', text: body.next_hint }));
+  }
+
+  const warns = (body && Array.isArray(body.warnings)) ? body.warnings : [];
+  if (warns.length) {
+    box.appendChild(el('p', { cls: 'note', text: '以下 ' + warns.length + ' 条被跳过（不是失败，但请核对）：' }));
+    const ul = el('ul');
+    warns.forEach(function (w) {
+      const line = (w && w.line) ? ('第 ' + w.line + ' 行：') : '';
+      ul.appendChild(el('li', { text: line + ((w && w.message) || '') }));
+    });
+    box.appendChild(ul);
+  }
+
+  const creds = (body && Array.isArray(body.credentials)) ? body.credentials : [];
+  if (creds.length) {
+    box.appendChild(el('p', {
+      cls: 'banner error',
+      text: '🔴 初始口令只显示这一次，请现在复制保存并转告本人（关掉页面就查不回来了）。',
+    }));
+    const table = el('table', { cls: 'grid' });
+    const head = el('tr');
+    head.appendChild(el('th', { text: '登录名' }));
+    head.appendChild(el('th', { text: '初始口令' }));
+    table.appendChild(head);
+    creds.forEach(function (c) {
+      const tr = el('tr');
+      tr.appendChild(el('td', { text: (c && c.login) || '' }));
+      tr.appendChild(el('td', { text: (c && c.password) || '' }));
+      table.appendChild(tr);
+    });
+    box.appendChild(table);
+  }
+
+  if (!dryRun && created) {
+    box.appendChild(el('p', { cls: 'note', text: '下一步：先刷新组列表再切组，新对象才出现在下拉里。' }));
+  }
+}
+
+/** 下载模板：后端回 JSON（content 为 CSV 全文），这里造 Blob 触发浏览器下载。 */
+async function downloadImportTemplate() {
+  const errBox = $('objErr');
+  showBanner(errBox, null);
+  const t = ($('objType') && $('objType').value) || 'classes';
+  try {
+    const body = await apiGet('/api/import/template', { type: t });
+    // 🔴 必须带 BOM（\ufeff）：否则 Excel 双击打开中文全乱码，老师会以为模板本身是坏的
+    const blob = new Blob(['\ufeff' + ((body && body.content) || '')], {
+      type: 'text/csv;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (body && body.filename) || ('导入模板-' + t + '.csv');
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    showBanner(errBox, '模板下载失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function runObjectImport() {
+  const btn = $('objBtn');
+  const errBox = $('objErr');
+  const box = $('objBox');
+  showBanner(errBox, null);
+
+  if (USE_MOCK) {
+    showBanner(errBox, '离线演示（mock）不支持导入：本功能需连真实服务。');
+    return;
+  }
+  const type = ($('objType') && $('objType').value) || '';
+  if (!type) {
+    showBanner(errBox, '请先选择导入类型。');
+    return;
+  }
+  const file = ($('objFile') && $('objFile').files) ? $('objFile').files[0] : null;
+  if (!file) {
+    showBanner(errBox, '请先选择一个 CSV 文件。');
+    return;
+  }
+  // .xlsx 是压缩包，服务端解不出编码只会回「编码不对」——在这里先拦住，说人话
+  const lower = (file.name || '').toLowerCase();
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
+    showBanner(errBox, '这是 Excel 工作簿，不是 CSV：请在 Excel 里「另存为 → CSV UTF-8」后再导入。');
+    return;
+  }
+  if (file.size > 1024 * 1024) {
+    showBanner(errBox, '文件 ' + Math.ceil(file.size / 1024) + 'KB 超过 1MB 上限，请拆分后分批导入。');
+    return;
+  }
+  const dryRun = !($('objCommit') && $('objCommit').checked);
+
+  btn.disabled = true;
+  btn.textContent = dryRun ? '预检中…' : '导入中…';
+  setFoldState('objSum', dryRun ? '预检中…' : '导入中…', '');
+  try {
+    const buf = await file.arrayBuffer();
+    const url = new URL('/api/import/objects', window.location.origin);
+    url.searchParams.set('type', type);
+    url.searchParams.set('dry_run', dryRun ? 'true' : 'false');
+    if (state.groupId) url.searchParams.set('group', state.groupId);
+    let res;
+    try {
+      res = await fetch(url.toString(), {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'text/csv', Accept: 'application/json' }),
+        body: buf,
+      });
+    } catch (netErr) {
+      throw new Error('请求被中断：最常见原因是文件超过 1MB（服务端上限），也可能是服务不可达。');
+    }
+    let body = null;
+    try { body = await readBody(res); } catch (parseErr) { body = null; }
+    if (!res.ok) throwHttpError(res, body, !!state.token);
+    renderObjectImportResult(body, dryRun);
+    const created = (body && typeof body.created === 'number') ? body.created : 0;
+    setFoldState(
+      'objSum',
+      (dryRun ? ('预检通过 ' + created + ' 条') : ('已新建 ' + created + ' 个')),
+      'ok'
+    );
+    openFold('objDetails');
+  } catch (e) {
+    const errs = (e && e.status)
+      ? objImportErrorLines(e.body, e.status)
+      : [{ line: 0, message: (e && e.message) ? e.message : String(e) }];
+    showBanner(errBox, '导入未执行：' + errs.length + ' 处问题，原因逐条列在下方。');
+    clear(box);
+    const ul = el('ul');
+    errs.forEach(function (it) {
+      const line = (it && it.line) ? ('第 ' + it.line + ' 行：') : '';
+      ul.appendChild(el('li', { text: line + ((it && it.message) || '') }));
+    });
+    box.appendChild(ul);
+    openFold('objDetails');
+    setFoldState('objSum', '导入失败，见逐行说明', 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '开始导入';
+  }
+}
+
+/** 绑定入口。单独一个函数：DOMContentLoaded 里挂一次，避免与 bindEvents 抢顺序。 */
+function bindObjectImport() {
+  const runBtn = $('objBtn');
+  if (runBtn) runBtn.addEventListener('click', runObjectImport);
+  const tplBtn = $('objTplBtn');
+  if (tplBtn) tplBtn.addEventListener('click', downloadImportTemplate);
+}
+
+document.addEventListener('DOMContentLoaded', bindObjectImport);
+
+/* =============================================================================
+ * 14. 学期 / 作息 / 日历（2026-11-29 卡 P1-1）
+ * -----------------------------------------------------------------------------
+ * 编号说明同 13：接在文件末尾，不参与重编号。
+ *
+ * 🔴 三条口径：
+ *   1. 写接口只有 own 档能过（教师天花板 propose → 403）。按钮不按权限灰，
+ *      被拒就显示后端原文（AGENTS §8：前端不推权限）。
+ *   2. 调休必须带「按周几」：不填后端 400，前端不替用户猜。
+ *   3. 改作息会影响已排课的时间显示，保存后提示复核周视图（后端也回 affected_schedules）。
+ * ========================================================================== */
+
+const DOW_LABEL = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+function termErrBox() {
+  return $('termErr');
+}
+
+/** 小工具：往容器里放一行「空态」文案，避免留白。 */
+function emptyLine(node, text) {
+  clear(node);
+  node.appendChild(el('div', { cls: 'empty', text: text }));
+}
+
+function renderTerms(terms) {
+  const box = $('termList');
+  if (!box) return;
+  if (!terms.length) {
+    emptyLine(box, '还没有学期。先建一个，否则算不出周次与单双周。');
+    return;
+  }
+  clear(box);
+  const table = el('table', { cls: 'grid' });
+  const head = el('tr');
+  ['名称', '起始', '结束', '第 1 周'].forEach(function (t) {
+    head.appendChild(el('th', { text: t }));
+  });
+  table.appendChild(head);
+  terms.forEach(function (t) {
+    const tr = el('tr');
+    tr.appendChild(el('td', { text: t.name }));
+    tr.appendChild(el('td', { text: t.start_date }));
+    tr.appendChild(el('td', { text: t.end_date }));
+    tr.appendChild(el('td', { text: t.week1_parity === 2 ? '双周' : '单周' }));
+    table.appendChild(tr);
+  });
+  box.appendChild(table);
+}
+
+function renderSlots(slots) {
+  const box = $('psList');
+  if (!box) return;
+  if (!slots.length) {
+    emptyLine(box, '还没有作息配置。每一节的时间都要有，否则课表无法按时段显示。');
+    return;
+  }
+  clear(box);
+  const table = el('table', { cls: 'grid' });
+  const head = el('tr');
+  ['周几', '节次', '时间', '状态'].forEach(function (t) {
+    head.appendChild(el('th', { text: t }));
+  });
+  table.appendChild(head);
+  slots.slice(0, 120).forEach(function (s) {
+    const tr = el('tr');
+    tr.appendChild(el('td', { text: DOW_LABEL[s.day_of_week] || String(s.day_of_week) }));
+    tr.appendChild(el('td', { text: '第 ' + s.idx + ' 节' }));
+    tr.appendChild(el('td', { text: s.start_time + ' – ' + s.end_time }));
+    tr.appendChild(el('td', { text: s.enabled ? '启用' : '停用' }));
+    table.appendChild(tr);
+  });
+  box.appendChild(table);
+  if (slots.length > 120) {
+    box.appendChild(el('p', {
+      cls: 'note',
+      text: '共 ' + slots.length + ' 条，这里只展示前 120 条（保存某一条见上方表单）。',
+    }));
+  }
+}
+
+function renderCalendar(days) {
+  const box = $('calList');
+  if (!box) return;
+  if (!days.length) {
+    emptyLine(box, '这个区间里没有放假或调休设置。');
+    return;
+  }
+  clear(box);
+  const ul = el('ul');
+  days.forEach(function (d) {
+    const li = el('li');
+    const what = (d.kind === 'holiday')
+      ? '放假'
+      : ('调休 → 按' + (DOW_LABEL[d.as_of_dow] || ('周' + d.as_of_dow)) + '上课');
+    li.appendChild(el('span', { text: d.date + '：' + what + (d.note ? '（' + d.note + '）' : '') }));
+    const btn = el('button', { type: 'button', text: '撤销' });
+    btn.addEventListener('click', function () { clearCalendarDay(d.date); });
+    li.appendChild(btn);
+    ul.appendChild(li);
+  });
+  box.appendChild(ul);
+}
+
+async function loadTermConfig() {
+  const errBox = termErrBox();
+  showBanner(errBox, null);
+  setFoldState('termSum', '加载中…', '');
+  try {
+    const terms = ((await apiGet('/api/terms', withGroup({}))) || {}).terms || [];
+    renderTerms(terms);
+    const slots = ((await apiGet('/api/period-slots', withGroup({}))) || {}).slots || [];
+    renderSlots(slots);
+    let from = '';
+    let to = '';
+    if (terms.length) {
+      from = terms[0].start_date;
+      to = terms[terms.length - 1].end_date;
+    }
+    if (from && to) {
+      const days = ((await apiGet('/api/calendar/days', withGroup({ from: from, to: to }))) || {}).days || [];
+      renderCalendar(days);
+    } else {
+      renderCalendar([]);
+    }
+    setFoldState('termSum', terms.length + ' 个学期 · ' + slots.length + ' 条作息', 'ok');
+  } catch (e) {
+    showBanner(errBox, '加载失败：' + ((e && e.message) ? e.message : String(e)));
+    setFoldState('termSum', '加载失败', 'error');
+    emptyLine($('termList'), '加载失败，见上方提示。');
+    emptyLine($('psList'), '加载失败，见上方提示。');
+    emptyLine($('calList'), '加载失败，见上方提示。');
+  }
+}
+
+async function saveTerm() {
+  const errBox = termErrBox();
+  showBanner(errBox, null);
+  const name = ($('termName') && $('termName').value || '').trim();
+  const start = ($('termStart') && $('termStart').value) || '';
+  const end = ($('termEnd') && $('termEnd').value) || '';
+  if (!name || !start || !end) {
+    showBanner(errBox, '名称、起始日期、结束日期都要填。');
+    return;
+  }
+  try {
+    await apiPost('/api/terms', withGroup({}), {
+      name: name,
+      start_date: start,
+      end_date: end,
+      week1_parity: parseInt(($('termParity') && $('termParity').value) || '1', 10),
+    });
+    if ($('termName')) $('termName').value = '';
+    await loadTermConfig();
+  } catch (e) {
+    showBanner(errBox, '保存学期失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function saveSlot() {
+  const errBox = termErrBox();
+  showBanner(errBox, null);
+  const payload = {
+    day_of_week: parseInt(($('psDow') && $('psDow').value) || '1', 10),
+    idx: parseInt(($('psIdx') && $('psIdx').value) || '1', 10),
+    start_time: ($('psStart') && $('psStart').value) || '',
+    end_time: ($('psEnd') && $('psEnd').value) || '',
+    enabled: ($('psEnabled') && $('psEnabled').checked) ? 1 : 0,
+  };
+  if (!payload.start_time || !payload.end_time) {
+    showBanner(errBox, '开始时间与结束时间都要填。');
+    return;
+  }
+  try {
+    const res = await apiPost('/api/period-slots', withGroup({}), { slots: [payload] });
+    await loadTermConfig();
+    if (res && typeof res.affected_schedules === 'number') {
+      showBanner(
+        errBox,
+        '已保存。影响 ' + res.affected_schedules + ' 条已排日程的时间显示，请复核周视图。'
+      );
+      const box = $('termErr');
+      if (box) box.className = 'banner ok';
+    }
+  } catch (e) {
+    showBanner(errBox, '保存作息失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function saveCalendarDay() {
+  const errBox = termErrBox();
+  showBanner(errBox, null);
+  const date = ($('calDate') && $('calDate').value) || '';
+  const kind = ($('calKind') && $('calKind').value) || 'holiday';
+  if (!date) {
+    showBanner(errBox, '请先选日期。');
+    return;
+  }
+  const payload = { date: date, kind: kind };
+  if (kind === 'makeup') {
+    payload.as_of_dow = parseInt(($('calDow') && $('calDow').value) || '1', 10);
+  }
+  try {
+    await apiPost('/api/calendar/days', withGroup({}), payload);
+    await loadTermConfig();
+  } catch (e) {
+    showBanner(errBox, '保存失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function clearCalendarDay(date) {
+  const errBox = termErrBox();
+  showBanner(errBox, null);
+  try {
+    await apiDelete('/api/calendar/days', withGroup({ date: date }));
+    await loadTermConfig();
+  } catch (e) {
+    showBanner(errBox, '撤销失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+function bindTermConfig() {
+  const details = $('termDetails');
+  if (details) {
+    // 首次展开才加载：这三个列表对多数用户是「配一次就不动」，不该拖慢首屏
+    details.addEventListener('toggle', function () {
+      if (details.open && !details.dataset.loaded) {
+        details.dataset.loaded = '1';
+        loadTermConfig();
+      }
+    });
+  }
+  const pairs = [
+    ['termBtn', saveTerm],
+    ['psBtn', saveSlot],
+    ['calBtn', saveCalendarDay],
+  ];
+  pairs.forEach(function (pair) {
+    const node = $(pair[0]);
+    if (node) node.addEventListener('click', pair[1]);
+  });
+}
+
+document.addEventListener('DOMContentLoaded', bindTermConfig);

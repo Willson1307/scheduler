@@ -669,13 +669,108 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 必填列 | 班级、教师、课程、星期、开始节次（缺任一 → 400，回显缺了哪几列） |
 | 可选列 | 持续节次、教室、生效起始、生效结束、周次 |
 | 未知列 | **400 并回显列名**（不静默忽略） |
-| 上限 | 请求体 **1MB**（`http_api.MAX_BODY_BYTES`，超限 **413**，此时服务端不读请求体直接断连）；数据行 **2000**（超限 400，报 `line` = MAX_ROWS+2） |
+| 上限 | 请求体 **1MB**（`http_api.MAX_BODY_BYTES`，超限 **413**，此时服务端不读请求体直接断连）；数据行 **2000** —— 🔴 2026-11-29 起**超限不再 400**：先写前 2000 行并返回 `truncated:true` + `next_hint`，前端按 **1500 行/批**切片推进（P0-3） |
+| 🔴 幂等（2026-11-29 起） | 批内重复行与「库中已存在完全相同日程」**一律跳过并计数**，不再 400。同一文件连导两次：第二次 `imported=0`、`skipped=N`，日程总数不变。跳过必须带 `line` 与原因（静默跳过与静默写入一样危险） |
 | dry_run 语义 | 缺省 **true**：只预检、库内 0 条新增（实现是库副本上跑完再丢）。写库必须显式 `false` |
-| 成功响应 | `200 {"ok":true,"dry_run":bool,"imported":N,"errors":[],"encoding":"utf-8-sig"\|"gb18030","conflicts":{"count":N,"from":"YYYY-MM-DD","to":"YYYY-MM-DD","advisory"?}}` |
+| 成功响应 | `200 {"ok":true,"dry_run":bool,"imported":N,"skipped":M,"truncated":bool,"total_rows":T,"errors":[],"skips":[{"line":N,"message":"..."}],"encoding":"utf-8-sig"\|"gb18030","next_hint":str\|null,"conflicts":{"count":N,"from":"YYYY-MM-DD","to":"YYYY-MM-DD","advisory"?}}` |
 | 行错误响应 | `400 {"ok":false,"dry_run":bool,"imported":0,"errors":[{"line":N,"message":"..."}],"encoding":"..."}` —— **任一行错就列全部错误行**，一条不漏；库内 0 条新增 |
 | ⚠️ 冲突统计口径 | 统计区间超过 **62 天**自动截断，附 `conflicts.advisory`。学校导整学期时，`count` 是**截断过**的数，不能说成全学期 |
 | ⚠️ 前端须适配 | 400 有**两种形状**（编码错 `{"error":...}` / 行错 `{"ok":false,"errors":[...]}`），只用一种解析会丢行号 |
 | 落库路径 | `b_import_kernels.write_rows` → 领域层 `create_periodic`，与手工录入逐字段同路径（不走旁路写库） |
+
+---
+
+## 16. 对象与名单导入 + 导入模板（2026-11-29，卡 P0-1 / P0-4）
+
+> 一条路由、路径固定、`type` 走 query —— **不做路径参数**（R6.2：`/api/x/<id>/y`
+> 这类路由注册不上，表现为 404 静默）。也不复用 `/api/import/csv` 自动判表头：
+> `「班级,教师,课程,…」` 与 `「班级,名称,…」` 开头一样，sniff 判错会把对象写进日程
+> （或反过来），而两条写路径的权限档位不同，出错只报「契约不符」，查不出来。
+
+### 16.1 `POST /api/import/objects?type=classes|teachers|students|resources`
+
+请求体 = CSV **原始字节**（与 §15 形态 B 同口径：先 `utf-8-sig`、失败退 `gb18030`）。
+`dry_run` 缺省 **true**（只预演、库内 0 条新增）；写库必须显式 `?dry_run=false`。
+
+| type | 列（第一个为必填） | 落库 |
+|---|---|---|
+| `classes` | `名称`、`上级`(可选) | `objects(kind='group')`；上级为空挂「全校」根组；`object_edges` 父边 |
+| `teachers` | `姓名`、`登录名`、`所属组` | `objects(kind='user')` + `users`(role=teacher) + `group_roles`(own，有效档 = propose) |
+| `students` | `姓名`、`班级` | `objects(kind='user')` + 挂到班级下；**不建登录账号** |
+| `resources` | `名称`、`资源类型`(可选)、`容量`(可选) | `objects(kind='resource', capacity, resource_type)` |
+
+| 项 | 内容 |
+|---|---|
+| 鉴权 | `@require_auth`；未登录 **401** |
+| 权限 | 该组 **own** 档（`b_import_common.require_own`）。教师天花板 `propose` ⇒ 教师**永远 403**。改组织树比改课表更敏感：一条错误的学生导入会让后续按名字解析的课表全部指向错的人 |
+| 组织隔离 | `K.resolve_authorized_org` 定组与 org；跨组织 **403**（不是空集合） |
+| 导入顺序 | **班级 → 教师 → 学生 → 场地**（`b_import_common.IMPORT_ORDER`）。依赖项必须先导：学生依赖班级、教师依赖组 |
+| 🔴 不自动建上级 | 学生表里出现不存在的班级、班级表里出现不存在的上级 → **400 并指行号**，整份不写。隐式创建会让一个错别字多出一个垃圾班级，事后只能人工清 |
+| 同文件内引用 | `classes` 的「上级」可引用**本文件更靠前**的行；引用后面的行 → 400 并提示「请把上级排在前面」（结果可预期，不靠多跑几遍） |
+| 幂等 | 同名（同父）已存在 → **跳过并计数**，不重复建、不报错。`teachers` 以 `登录名` 为键；同一人多组写多行（跳过计数 +1，但**授权补齐**） |
+| 上限 | 请求体 **1MB**（超限 **413**）；数据行 **2000**：超过时**先写前 2000 行**并返回 `truncated:true` + `next_hint`，**不是 400 拦死**（整学期 30 班 × 9 科 ≈ 1350 行已贴边）。前端按 1500 行切片推进 |
+| 成功响应 | `200 {"ok":true,"dry_run":bool,"type":"...","created":N,"skipped":M,"grants":G,"truncated":bool,"total_rows":T,"encoding":"...","errors":[],"warnings":[{line,message}],"credentials":[{login,password}],"next_hint":str|null}` |
+| 行错误响应 | `400 {"ok":false,...,"errors":[{"line":N,"message":"..."}]}` —— 任一行错就列**全部**错误行；库内 0 条新增 |
+| 🔴 初始口令 | `teachers` 的初始口令由系统随机生成，**只在 `dry_run=false` 的响应里出现一次**，不入库明文、不写日志、不进预演结果（预演口令不会落库，给了会误导）。导入者须当场转告本人 |
+| 审计 | 每次真实写入记一条 `import_events`（谁导的 / 类型 / created / skipped / failed）。**不写 `event_log`**：那是试用采集表（`org_kind` 只认 trial/demo），混进去会污染章程第八条(六)的资格项数据。审计**只记数量**，不记姓名/班级名/登录名（R10.8） |
+| 表结构 | `objects` 新增 `resource_type`（ADD COLUMN，R7.3 允许）；`import_events` 为 CREATE TABLE。旧库靠 `b_import_common.ensure_import_tables` 的 PRAGMA 探测补列，连跑两次结果一致 |
+
+### 16.2 `GET /api/import/template?type=schedules|classes|teachers|students|resources`
+
+| 项 | 内容 |
+|---|---|
+| 鉴权 | `@require_auth`；401 |
+| 响应 | `200 {"ok":true,"type":"...","filename":"导入模板-<type>.csv","encoding":"utf-8-sig","content":"<CSV 全文>"}` |
+| 内容 | 表头 + 1 行示例 + `#` 开头的取值说明行。说明行在导入时被 `parse_table` 跳过，所以「照模板填」不会报错 |
+| 为什么用 JSON 回传 | `http_api` 只有 `_send_json` 一条出口（R5.3 签名固定），不为此改分发层；前端用 `content` 造 Blob 下载，体验与直出附件一致 |
+| ⚠️ 编码 | 前端写 Blob 必须用 `utf-8-sig`（带 BOM），否则 Excel 双击打开中文全乱码，老师会以为模板是坏的 |
+| 取值说明 | `schedules` 模板明确写清「星期」可写 **`周五`** 或 **`5`**（1=周一 … 7=周日），两种写法等价 |
+
+---
+
+## 17. 学期 / 作息 / 日历（2026-11-29，卡 P1-1）
+
+> 换一所学校 = 换学期起止、换作息时间表、标放假与调休。这三件事原来只能改代码
+> （只有领域函数 `occupancy.create_term`，没有 HTTP 入口），本节补的是写入口。
+> 三组接口统一：**读走组授权（跨组织 403，不是空列表），写要 own 档**。
+
+### 17.1 学期
+
+| 项 | 内容 |
+|---|---|
+| 路由 | `GET /api/terms?group=`、`POST /api/terms` |
+| POST body | `{"name":"2026-2027 第一学期","start_date":"2026-09-07","end_date":"2027-01-17","week1_parity":1}` |
+| 响应 | `200 {"ok":true,"terms":[...]}` / `200 {"ok":true,"term":{id,name,start_date,end_date,week1_parity}}` |
+| 校验 | 名称非空且 ≤64 字；`start<=end`；`week1_parity ∈ {1,2}` |
+| 🔴 不覆盖 | 同名学期 → **409**；与已有学期区间重叠 → **409**（列出重叠对象）。<br>理由：领域层 `create_term` 是 `INSERT OR REPLACE`，同名再建会**静默覆盖**整个学期，而「同名改日期」恰恰是换学校时最常见的操作 |
+| 权限 | 读：组授权；写：`own` 档（否则 403） |
+
+### 17.2 作息（period_slots）
+
+| 项 | 内容 |
+|---|---|
+| 路由 | `GET /api/period-slots?group=`、`POST /api/period-slots` |
+| POST body | `{"slots":[{"day_of_week":1,"idx":1,"name":"第1节","start_time":"08:00","end_time":"08:45","enabled":1}]}` |
+| 响应 | `200 {"ok":true,"updated":N,"affected_schedules":M,"hint":"..."}` |
+| 校验 | `day_of_week ∈ 1..7`；`idx ∈ 1..16`；时间 `HH:MM` 且 `start<end`；`enabled` 缺省 1 |
+| 写入 | 按 `(org_id, day_of_week, idx)` **upsert**（R7 允许；表本身有 UNIQUE） |
+| ⚠️ 影响面 | 节次时间是周掩码的**解释依据**：改完已排的课会按新时间显示。接口返回 `affected_schedules` 并提示复核，**不自动重排** |
+| 🔴 为什么不叫 `/api/slots` | `GET /api/slots` 已被「查空位」（B 批·局部补排，参数 target/from/to）占用。同路径两种语义 → 前端两套解析、排障时无法判断 400 来自哪边 |
+| 权限 | 读：组授权；写：`own` 档 |
+
+### 17.3 日历（放假 / 调休）
+
+| 项 | 内容 |
+|---|---|
+| 路由 | `GET /api/calendar/days?from=&to=`、`POST /api/calendar/days`、`DELETE /api/calendar/days?date=` |
+| POST body | 放假：`{"date":"2026-10-01","kind":"holiday","note":"国庆"}`<br>调休：`{"date":"2026-10-11","kind":"makeup","as_of_dow":1}`（按周一课表上课） |
+| 响应 | `200 {"ok":true,"day":{date,kind,as_of_dow,note}}` / DELETE `200 {"ok":true,"date":"...","deleted":N}` |
+| 落库 | `holiday` → `calendar_exceptions(kind='holiday')`（UNIQUE(org,date) upsert）<br>`makeup` → **`schedule_exceptions(scope='day', mode='as_of', as_of_dow=N)`** |
+| 🔴 调休为什么写 schedule_exceptions | `calendar_exceptions.kind='makeup'` 在代码里**已无任何效果**（只认 holiday，`occupancy.py:551-553`）。写错地方的表现是「设了调休、课表没变、也不报错」 |
+| 🔴 同日互斥 | 同一天已放假再设调休（或反过来）→ **409**。两者同时存在会让 `load_exceptions` 抛矛盾（`:592-597`），而那是请求之外炸 |
+| 幂等 | 同一天重复提交同一设置不堆行（放假 upsert；调休先删同日 as_of 再插） |
+| 查询区间 | 缺 `from`/`to` → 400；跨度 >400 天 → 400（防整学年一次拉爆） |
+| 权限 | 读：组授权；写：`own` 档 |
 
 ---
 
@@ -690,3 +785,6 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-13 | **新增 §13 组织公告**（`GET\|POST\|DELETE /api/announcements`，卡 rTVvb8）：每组织恒一条（upsert）、`own` 档可写、组织隔离、`announcement: null` 语义、`already_inactive` 幂等、`body_md` 原样不转义。纯追加，§1–§12 未改 | 队长（AI 辅助） |
 | 2026-11-15 | **新增 §14 审批流读取侧可见性**（卡 rRK0Q5）：`GET /api/approvals` 与 `GET /api/approvals/events` 补可见性口径——本人或档位严格高于提出人（与只批下级同源），修复教师B 能看到教师A 改课申请的读取侧越权。纯追加，接口签名与响应结构未改 | 后端（张晋嘉，AI 辅助） |
 | 2026-11-28 | **新增 §15 `POST /api/import/csv`**（卡 import-ui）：接口 2026-11 就合进 `main` 但契约缺条目，本次按代码实际行为补记（两形态请求体 / 仅 own 档 / 1MB+2000 行上限 / dry_run 缺省 true / 400 两种错误形状 / 62 天截断 advisory）。纯追加，实现一行未改；同批给 doctor 白名单补登记该路由 | 队长（AI 辅助） |
+| 2026-11-29 | **新增 §16 对象与名单导入 + 导入模板**（卡 P0-1 / P0-4）：`POST /api/import/objects?type=` 一条路由四种类型（classes/teachers/students/resources），`GET /api/import/template?type=` 出带取值说明的模板；含「不自动建上级」「同名跳过并计数」「超 2000 行截断而非 400」「初始口令只在响应出现一次」「审计写 import_events 不写 event_log」五条硬口径。纯追加，§15 及更早小节未改；同批给 doctor 白名单补登记两条路由 | 队长（AI 辅助） |
+| 2026-11-29 | **§15 两处语义变更**（卡 P0-2 / P0-3）：①行级重复（批内 + 库中已存在）由 **400 改为跳过并计数**（新增 `skipped` / `skips[]`），否则「同一份文件导第二次」必然失败；②数据行超 2000 由 **400 改为先写前 2000 行** + `truncated` / `total_rows` / `next_hint`，前端按 1500 行/批切片。响应只增字段，不改既有字段语义 | 队长（AI 辅助） |
+| 2026-11-29 | **新增 §17 学期 / 作息 / 日历**（卡 P1-1）：`GET|POST /api/terms`、`GET|POST /api/period-slots`、`GET|POST|DELETE /api/calendar/days`。要点：同名学期 409 不覆盖（领域层 `create_term` 是 INSERT OR REPLACE）；作息走 `/api/period-slots` 而非 `/api/slots`（后者已是「查空位」）；调休写 `schedule_exceptions(as_of)` 而非 `calendar_exceptions(makeup)`（后者已无效果）；同日放假与调休互斥 409。纯追加，§1–§16 未改 | 队长（AI 辅助） |

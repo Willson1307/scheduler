@@ -35,10 +35,12 @@ from datetime import date, timedelta
 
 from .http_api import ApiError
 
+from . import b_import_common as C
+
 from scheduler.authz import effective_level
 from scheduler.occupancy import scan
 from scheduler.schedules import NewSchedule, create_periodic
-from scheduler.slots import bit, load_slot_config
+from scheduler.slots import bit, decode_mask, hex_to_mask, load_slot_config
 
 # ---------------------------------------------------------------------------
 # 契约常量（卡面 r18onN 写死，不得自改口径）
@@ -53,8 +55,10 @@ OPTIONAL_COLUMNS = ("持续节次", "教室", "生效起始", "生效结束", "�
 #: 表头允许出现的全部列。🔴 出现集合之外的列 → 400 并回显列名（不静默忽略）
 ALL_COLUMNS = frozenset(REQUIRED_COLUMNS + OPTIONAL_COLUMNS)
 
-#: 数据行数上限（防一次误传整学期+整校把服务拖死）
-MAX_ROWS = 2000
+#: 数据行数上限（防一次误传整学期+整校把服务拖死）。
+#: 🔴 与对象导入共用同一个值（`b_import_common.MAX_ROWS`）：两条导入路径各定一个
+#: 上限迟早对不上，用户会问「为什么学生能导 2000、课表只能 1500」。
+MAX_ROWS = C.MAX_ROWS
 
 #: 冲突统计窗口上限（天）。跳度超过则截断并给 advisory，防整学期展开拖慢。
 MAX_CONFLICT_WINDOW_DAYS = 62
@@ -282,12 +286,15 @@ def validate_and_map(
     header: list[str],
     rows: list[tuple[int, list[str]]],
     today: date,
-) -> tuple[list[MappedRow], list[dict]]:
-    """全量校验 + 名字解析 + 默认值填充。
+) -> tuple[list[MappedRow], list[dict], list[dict]]:
+    """全量校验 + 名字解析 + 默认值填充 + 幂等去重。
 
-    返回 (映射成功的行, 错误列表)。🔴 错误**跨行全收**：第 3 行坏不会
+    返回 (映射成功的行, 错误列表, 跳过列表)。🔴 错误**跨行全收**：第 3 行坏不会
     遮住第 7 行的错——「errors 列全部行号，一条也不放过」。
     每行只报**第一个**错误（一行一个错已足够定位），但每行都会被检查。
+
+    ⚠️ 跳过（skips）与错误（errors）是两回事：跳过是幂等的正常结果，不阻断导入；
+    错误是数据有问题，整份不写。
     """
     errors: list[dict] = []
 
@@ -297,7 +304,7 @@ def validate_and_map(
     # ---- 表头校验（line=1：表头永远在第一行，空行已被 parse_csv 跳过）----
     if not header:
         err(1, "CSV 为空：没有表头（第一行必须是列名）")
-        return [], errors
+        return [], errors, []
     missing = [c for c in REQUIRED_COLUMNS if c not in header]
     if missing:
         err(1, f"表头缺少必填列：{('、'.join(missing))}")
@@ -305,12 +312,12 @@ def validate_and_map(
     if unknown:
         err(1, f"表头出现不认识的列（本接口不静默忽略未知列）：{('、'.join(unknown))}")
     if errors:
-        return [], errors
+        return [], errors, []
 
-    # ---- 行数上限 ----
-    if len(rows) > MAX_ROWS:
-        err(rows[MAX_ROWS][0], f"数据行数 {len(rows)} 超过上限 {MAX_ROWS}")
-        return [], errors
+    # ---- 行数上限：截断在 run_import 里做（C.take_batch）----
+    # 为什么不再在这里 400：整学期 30 班 × 9 科 ≈ 1350 行已贴边，一次导整校必爆
+    # 2000；拦成 400 等于「永远导不进去」。正确做法是先写前 MAX_ROWS 行并告知
+    # 还剩多少，由前端继续推进（P0-3）。
 
     col_index = {name: i for i, name in enumerate(header)}
 
@@ -454,23 +461,119 @@ def validate_and_map(
             )
         )
 
-    # ---- 重复行（映射后口径）----
+    # ---- 幂等（批内重复 + 库内已存在，同一套口径：只跳过、不报错）----
+    # 为什么批内重复不再 400：同一份文件导第二次时，若文件内部本来就有重复行，
+    # 400 会把整次导入拦死，而老师要的是「已经导过的别再导一遍」。
+    # 跳过必须**带着行号和原因**回给前端 —— 静默跳过和静默写入一样危险。
     seen: dict[tuple, int] = {}
-    dedup_errors: list[dict] = []
+    existing = existing_row_keys(conn, org_id)
+    skipped: list[dict] = []
     kept: list[MappedRow] = []
     for r in mapped:
         key = r.dedup_key()
         if key in seen:
-            dedup_errors.append(
-                {"line": r.line, "message": f"与第 {seen[key]} 行重复（班级/教师/课程/星期/节次/周次/区间/教室完全相同）"}
+            skipped.append(
+                {"line": r.line, "message": f"与第 {seen[key]} 行重复，已跳过（不重复写）"}
             )
-        else:
-            seen[key] = r.line
-            kept.append(r)
-    errors.extend(dedup_errors)
+            continue
+        seen[key] = r.line
+        if key in existing:
+            skipped.append(
+                {"line": r.line, "message": "库中已有完全相同的日程，已跳过（重复导入不会翻倍）"}
+            )
+            continue
+        kept.append(r)
 
     errors.sort(key=lambda e: e["line"])
-    return kept, errors
+    return kept, errors, skipped
+
+
+def _blocks(mask: int) -> list[tuple[int, int, int]]:
+    """周掩码 → [(周几, 起始节, 连上几节)]，把同一天连续的节次合并成块。
+
+    与导入口径对齐：一行 CSV = 同一天连续 N 节 → bit(dow, start..start+N-1)。
+    不合并的话，「周一 1-2 节」会被拆成两条签名，永远匹配不上。
+    """
+    per_dow: dict[int, list[int]] = {}
+    for dow, idx in decode_mask(mask):
+        per_dow.setdefault(dow, []).append(idx)
+    out: list[tuple[int, int, int]] = []
+    for dow, idxs in sorted(per_dow.items()):
+        idxs.sort()
+        start = prev = idxs[0]
+        for idx in idxs[1:]:
+            if idx == prev + 1:
+                prev = idx
+                continue
+            out.append((dow, start, prev - start + 1))
+            start = prev = idx
+        out.append((dow, start, prev - start + 1))
+    return out
+
+
+def existing_row_keys(conn: sqlite3.Connection, org_id: str) -> set[tuple]:
+    """库内已存在的「单块周期日程」签名集合，键与 `MappedRow.dedup_key()` 同口径。
+
+    为什么需要查库：去重原本只在同一批 CSV 内做（dedup_key），导两次就是双倍
+    课表——而真实场景恰恰是「老师改完 Excel 又重导了一遍」。
+
+    只收「恰好 1 个班级 + 1 个教师 + 0/1 个教室」的日程：一行 CSV 映射出来就是
+    这种形状；多目标/多教室的日程无法与单行签名对齐，**不参与去重**
+    （宁可多建一条，也不能把不同的课误判成重复而跳过——跳过就是静默丢数据）。
+    """
+    schedules = conn.execute(
+        "SELECT s.id, s.title, p.week_parity, p.slot_bitmap, p.valid_from, p.valid_to"
+        " FROM schedules s JOIN schedule_periodic p ON p.schedule_id = s.id"
+        " WHERE s.org_id = ?",
+        (org_id,),
+    ).fetchall()
+    if not schedules:
+        return set()
+
+    targets: dict[str, list[str]] = {}
+    teachers: dict[str, list[str]] = {}
+    rooms: dict[str, list[str]] = {}
+    for r in conn.execute(
+        "SELECT schedule_id, object_id, role FROM schedule_participants"
+        " WHERE schedule_id IN (SELECT id FROM schedules WHERE org_id = ?)",
+        (org_id,),
+    ).fetchall():
+        if r["role"] == "target":
+            targets.setdefault(r["schedule_id"], []).append(r["object_id"])
+        elif r["role"] == "teacher":
+            teachers.setdefault(r["schedule_id"], []).append(r["object_id"])
+    for r in conn.execute(
+        "SELECT schedule_id, resource_id FROM schedule_resources"
+        " WHERE schedule_id IN (SELECT id FROM schedules WHERE org_id = ?)",
+        (org_id,),
+    ).fetchall():
+        rooms.setdefault(r["schedule_id"], []).append(r["resource_id"])
+
+    keys: set[tuple] = set()
+    for r in schedules:
+        sid = r["id"]
+        cids = targets.get(sid, [])
+        tids = teachers.get(sid, [])
+        rids = rooms.get(sid, [])
+        if len(cids) != 1 or len(tids) != 1 or len(rids) > 1:
+            continue
+        room = rids[0] if rids else None
+        for dow, start, duration in _blocks(hex_to_mask(r["slot_bitmap"])):
+            keys.add(
+                (
+                    cids[0],
+                    tids[0],
+                    r["title"],
+                    dow,
+                    start,
+                    duration,
+                    r["week_parity"],
+                    r["valid_from"],
+                    r["valid_to"],
+                    room,
+                )
+            )
+    return keys
 
 
 # ---------------------------------------------------------------------------
@@ -610,16 +713,31 @@ def run_import(
     而卡面要求 400 响应携带**全部**行号错误列表——必须返回自定义 body。
     http_api._normalize_result 对 (status, payload) 元组原生支持
     （require_auth 的 401 就是这么返回的）。
+
+    两处语义在 P0-2/P0-3 改了（docs/07 §15 已同批更新）：
+      1. 重复行（批内 + 库内已存在）由 400 改为**跳过并计数**：400 会让
+         「导第二次」必然失败，而幂等才是用户要的。
+      2. 超过 MAX_ROWS 由 400 改为**先写前 MAX_ROWS 行** + truncated 提示：
+         拦成 400 等于整校永远导不进去。
     """
     header, rows = parse_csv(csv_text)
-    mapped, errors = validate_and_map(conn, org_id, header, rows, today)
+    # 截断必须在校验之前：否则 2000 行之后的坏行会拖死整次导入，
+    # 而用户明明只要前 2000 行。
+    kept_rows, truncated, total_rows = C.take_batch(rows)
+    mapped, errors, skipped = validate_and_map(conn, org_id, header, kept_rows, today)
+    hint = C.next_hint(truncated, total_rows, len(kept_rows))
 
     base = {
         "ok": False,
         "dry_run": dry_run,
         "imported": 0,
+        "skipped": 0,
+        "truncated": truncated,
+        "total_rows": total_rows,
         "errors": errors,
+        "skips": [],
         "encoding": encoding,
+        "next_hint": hint,
     }
     if errors:
         return 400, base  # 🔴 任一行错 → 一条都不写（全量回滚的入口在源头）
@@ -636,18 +754,34 @@ def run_import(
             "ok": True,
             "dry_run": True,
             "imported": len(mapped),
+            "skipped": len(skipped),
+            "truncated": truncated,
+            "total_rows": total_rows,
             "errors": [],
+            "skips": skipped,
             "encoding": encoding,
+            "next_hint": hint,
             "conflicts": conflicts,
         }
 
     write_rows(conn, org_id, created_by, mapped)
     conflicts = conflicts_payload(conn, org_id, mapped)
+    # 审计：只记数量与类型，不记姓名/班级名（R10.8）。建表幂等（旧库补表 + 补列）。
+    C.ensure_import_tables(conn)
+    C.record_import_event(
+        conn, org_id, created_by, "schedules", len(mapped), len(skipped), 0,
+        {"truncated": truncated, "total_rows": total_rows, "encoding": encoding},
+    )
     return {
         "ok": True,
         "dry_run": False,
         "imported": len(mapped),
+        "skipped": len(skipped),
+        "truncated": truncated,
+        "total_rows": total_rows,
         "errors": [],
+        "skips": skipped,
         "encoding": encoding,
+        "next_hint": hint,
         "conflicts": conflicts,
     }
