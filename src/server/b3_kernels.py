@@ -308,47 +308,11 @@ def aggregate_conflicts(conn, conflicts) -> tuple[list[dict], int]:
 ROLE_ORDER = {"teacher": 0, "target": 1, "participant": 2, "resource": 3}
 
 
-def _schedules_of_group(
-    conn: sqlite3.Connection, org_id: str, group_id: str
-) -> set[str]:
-    """与该组（含其全部下级）有关的日程 id 集合。
-
-    为什么按「日程相关」而不是只看冲突的 object_id：一条冲突发生在**教师**身上
-    （同一位老师同时被两个班排了课）时，object_id 是教师，而教师**不在任何组的
-    descendants 里**（教师只走 group_roles 授权，不挂 object_edges，见 P0-1 的
-    第 3 条铁律）。只看 object_id 会把「本班老师被外班占用」这类最该看的冲突滤掉。
-
-    object_edges 含 depth=0 自反边，所以「组自身」也在集合内。
-    """
-    rows = conn.execute(
-        "SELECT DISTINCT sp.schedule_id AS sid FROM schedule_participants sp"
-        "  JOIN schedules s ON s.id = sp.schedule_id"
-        " WHERE s.org_id = ? AND sp.object_id IN"
-        "   (SELECT descendant_id FROM object_edges WHERE ancestor_id = ?)"
-        " UNION"
-        " SELECT DISTINCT sr.schedule_id AS sid FROM schedule_resources sr"
-        "  JOIN schedules s ON s.id = sr.schedule_id"
-        " WHERE s.org_id = ? AND sr.resource_id IN"
-        "   (SELECT descendant_id FROM object_edges WHERE ancestor_id = ?)",
-        (org_id, group_id, org_id, group_id),
-    ).fetchall()
-    return {r["sid"] for r in rows}
-
-
-def conflict_payload(
-    conn: sqlite3.Connection, org_id: str, cfg, group_id: str | None = None
-) -> dict:
+def conflict_payload(conn: sqlite3.Connection, org_id: str, cfg) -> dict:
     """/api/conflicts 的完整响应体（聚合口径的唯一入口）。
 
     count     = 聚合后组数（演示库 3）
     raw_count = 原始条数（演示库 23）
-
-    P1-3（2026-11-29）：`group_id` 给定时只保留「与这一组有关」的冲突。
-    不传 group_id → 与改动前逐字一致（组织口径），保证既有调用与测试不受影响。
-
-    口径细节：一条冲突只要**任一侧日程**与组有关（参与者/资源落在组的下级闭包里）
-    就保留。这样才符合「切到某组后，这个班看到的冲突都与自己有关」——
-    跨组任课教师的冲突不会因为教师不挂在班级下而被漏掉。
 
     P0-3：存在静默跳过数据（孤儿行 / 无 term 日期 / 不落槽位活动）时，
     额外附 warnings 数组（加字段属契约 §12.3 非破坏性变更；干净数据不附，
@@ -357,22 +321,13 @@ def conflict_payload(
     date_from, date_to = resolve_window(cfg)
     slot_cfg = load_slot_config(conn, org_id)
     report = scan(conn, org_id, date_from, date_to, cfg=slot_cfg)
-    conflicts = report.conflicts
-    if group_id:
-        related = _schedules_of_group(conn, org_id, group_id)
-        conflicts = [c for c in conflicts if c.schedule_a in related or c.schedule_b in related]
-    items, raw_count = aggregate_conflicts(conn, conflicts)
+    items, raw_count = aggregate_conflicts(conn, report.conflicts)
     payload = {
         "count": len(items),
         "raw_count": raw_count,
         "window": window_payload(cfg),
         "items": items,
     }
-    if group_id:
-        # 只在**收窄口径**下附标记：不传 group 的响应必须与改动前逐字一致
-        # （test_server_api.test_payload_shape 冻结了那四个键，不能顺手改契约）。
-        payload["scope"] = "group"
-        payload["group_id"] = group_id
     if report.issues:
         payload["warnings"] = [iss.to_payload() for iss in report.issues]
     return payload
