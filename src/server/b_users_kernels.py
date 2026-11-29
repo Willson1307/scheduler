@@ -134,3 +134,175 @@ def bump_token_version(conn: sqlite3.Connection, user_id: str) -> int:
     conn.commit()
     row = conn.execute("SELECT token_version FROM users WHERE id = ?", (user_id,)).fetchone()
     return int(row[0] or 0) if row else 0
+
+
+# ---------------------------------------------------------------------------
+# 账号管理（卡 C2）
+# ---------------------------------------------------------------------------
+
+
+def visible_object_ids(conn: sqlite3.Connection, user_id: str) -> set[str]:
+    """「我能管理哪些账号」→ 返回 **objects.id** 集合。
+
+    公式（docs/07 §20.1）：
+      ① 我有授权的那些组的 descendants 中 kind='user'
+      ② 在那些组上有 group_roles 的账号（教师不挂 object_edges，只靠授权——
+         不并这一条，账号管理里将永远看不到老师）
+      ③ 我自己（有的账号不挂在任何组下，只取闭包会把自己漏掉）
+
+    为什么不是 `WHERE org_id = ?`：那会把全校名单列给年级组长——不报错、不 403，
+    纯静默越权（R11.5）。
+    """
+    from scheduler import authz
+
+    rows = conn.execute("SELECT object_id FROM users WHERE id = ?", (user_id,)).fetchone()
+    ids: set[str] = {rows["object_id"]} if rows else set()
+
+    groups = authz.authorized_groups(conn, user_id)
+    if not groups:
+        return ids
+    placeholders = ",".join("?" * len(groups))
+
+    for r in conn.execute(
+        f"SELECT DISTINCT e.descendant_id AS oid FROM object_edges e"
+        f" JOIN objects o ON o.id = e.descendant_id"
+        f" WHERE e.ancestor_id IN ({placeholders}) AND o.kind = 'user'",
+        tuple(groups),
+    ).fetchall():
+        ids.add(r["oid"])
+
+    for r in conn.execute(
+        f"SELECT DISTINCT u.object_id AS oid FROM group_roles gr"
+        f" JOIN users u ON u.id = gr.user_id"
+        f" WHERE gr.org_id IN (SELECT org_id FROM objects WHERE id IN ({placeholders}))"
+        f"   AND gr.group_id IN ({placeholders})",
+        tuple(groups) + tuple(groups),
+    ).fetchall():
+        ids.add(r["oid"])
+    return ids
+
+
+def list_users(conn: sqlite3.Connection, user_id: str) -> list[dict]:
+    """可见账号清单（绝不含 password_hash）。"""
+    ids = visible_object_ids(conn, user_id)
+    if not ids:
+        return []
+    placeholders = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"SELECT u.id, u.object_id, u.login, u.role, u.status,"
+        f"       u.must_change_password, o.name"
+        f" FROM users u JOIN objects o ON o.id = u.object_id"
+        f" WHERE u.object_id IN ({placeholders})"
+        f" ORDER BY o.name, u.login",
+        tuple(ids),
+    ).fetchall()
+    return [
+        {
+            "user_id": r["id"],
+            "object_id": r["object_id"],
+            "name": r["name"],
+            "login": r["login"],
+            "role": r["role"],
+            "status": r["status"],
+            "must_change_password": bool(r["must_change_password"]),
+        }
+        for r in rows
+    ]
+
+
+def require_visible(conn: sqlite3.Connection, actor_id: str, target_object_id: str) -> sqlite3.Row:
+    """目标账号必须在我可见范围内，否则 403（不是 404：这里不隐藏存在性，
+    因为账号列表本来就看得到自己组的人；别组的人一律 403）。"""
+    if target_object_id not in visible_object_ids(conn, actor_id):
+        raise ApiError(403, "该账号不在你可管理的范围内")
+    row = conn.execute(
+        "SELECT id, object_id, login, role FROM users WHERE object_id = ?", (target_object_id,)
+    ).fetchone()
+    if row is None:
+        raise ApiError(404, "账号不存在")
+    return row
+
+
+def create_login_user(
+    conn: sqlite3.Connection,
+    org_id: str,
+    actor_id: str,
+    name,
+    login,
+    role="teacher",
+    group_id: str | None = None,
+) -> dict:
+    """建一个可登录账号（对象 + users 行 + 一次性口令 + must_change=1）。
+
+    与对象导入同一口径：口令随机、只出现一次、首次登录必须改。
+    """
+    from scheduler.object_graph import add_edge, create_object, create_user
+
+    text_name = (name or "").strip() if isinstance(name, str) else ""
+    text_login = (login or "").strip() if isinstance(login, str) else ""
+    if not text_name or not text_login:
+        raise ApiError(400, "姓名与登录名都要填")
+    if role not in ("teacher", "student", "admin", "terminal"):
+        raise ApiError(400, f"role 不合法：{role!r}")
+    if conn.execute("SELECT 1 FROM users WHERE login = ?", (text_login,)).fetchone():
+        raise ApiError(409, f"登录名「{text_login}」已被占用")
+
+    obj_id = create_object(conn, org_id, "user", text_name)
+    password = temp_password()
+    uid = create_user(conn, obj_id, text_login, password, role=role)
+    conn.execute("UPDATE users SET must_change_password = 1 WHERE id = ?", (uid,))
+
+    if group_id:
+        # 组必须在本组织，且我有 own 档 —— 否则等于给别组插人
+        row = conn.execute(
+            "SELECT org_id FROM objects WHERE id = ? AND kind = 'group'", (group_id,)
+        ).fetchone()
+        if row is None or row["org_id"] != org_id:
+            raise ApiError(404, "组不存在或不属于当前组织")
+        if not authz_own(conn, actor_id, group_id):
+            raise ApiError(403, "你没有该组的 own 档权限")
+        from scheduler.authz import grant_role
+
+        grant_role(conn, org_id, group_id, uid, "own")
+    conn.commit()
+    return {
+        "user_id": uid,
+        "object_id": obj_id,
+        "name": text_name,
+        "login": text_login,
+        "role": role,
+        "password": password,
+    }
+
+
+def authz_own(conn: sqlite3.Connection, user_id: str, group_id: str) -> bool:
+    from scheduler import authz
+
+    return authz.effective_level(conn, user_id, group_id) == "own"
+
+
+def set_status(conn: sqlite3.Connection, actor_id: str, target_object_id: str, status) -> dict:
+    """停用 / 启用。停用时 `token_version+1` —— 否则旧令牌还能继续写。"""
+    if status not in ("active", "disabled"):
+        raise ApiError(400, f"status 只能是 active 或 disabled，收到 {status!r}")
+    row = require_visible(conn, actor_id, target_object_id)
+    conn.execute("UPDATE users SET status = ? WHERE id = ?", (status, row["id"]))
+    if status == "disabled":
+        conn.execute(
+            "UPDATE users SET token_version = token_version + 1 WHERE id = ?", (row["id"],)
+        )
+    conn.commit()
+    return {"user_id": row["id"], "login": row["login"], "status": status}
+
+
+def reset_password(conn: sqlite3.Connection, actor_id: str, target_object_id: str) -> dict:
+    """管理员重置口令：新一次性口令 + must_change=1 + 旧令牌全失效。"""
+    row = require_visible(conn, actor_id, target_object_id)
+    password = temp_password()
+    conn.execute(
+        "UPDATE users SET password_hash = ?, must_change_password = 1,"
+        " token_version = token_version + 1 WHERE id = ?",
+        (hash_password(password), row["id"]),
+    )
+    conn.commit()
+    return {"user_id": row["id"], "login": row["login"], "password": password}

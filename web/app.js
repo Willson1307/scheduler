@@ -6089,3 +6089,136 @@ function afterLoginPwdCheck(body) {
   }
   return false;
 }
+
+/* =============================================================================
+ * 17. 账号管理（2026-11-29 卡 C2）
+ * -----------------------------------------------------------------------------
+ * 🔴 列表由服务端决定可见范围（授权组后代 + 组上授权账号 + 自己），前端不做过滤。
+ * 🔴 一次性口令只出现一次：拿到就渲染 + 提示现在保存。
+ * ========================================================================== */
+
+function renderUsers(body) {
+  const box = $('usrBox');
+  if (!box) return;
+  clear(box);
+  const users = arr(body, 'users');
+  if (!users.length) {
+    box.appendChild(el('div', { cls: 'empty', text: '没有可见账号（或你没有该组权限）。' }));
+    return;
+  }
+  const table = el('table', { cls: 'grid' });
+  const head = el('tr');
+  ['姓名', '登录名', '角色', '状态', '操作'].forEach(function (t) {
+    head.appendChild(el('th', { text: t }));
+  });
+  table.appendChild(head);
+  users.forEach(function (u) {
+    const tr = el('tr');
+    tr.appendChild(el('td', { text: u.name }));
+    tr.appendChild(el('td', { text: u.login }));
+    tr.appendChild(el('td', { text: u.role }));
+    tr.appendChild(el('td', {
+      text: (u.status === 'disabled' ? '已停用' : '正常') +
+            (u.must_change_password ? '（待改密）' : ''),
+    }));
+    const ops = el('td');
+    const toggle = el('button', {
+      type: 'button',
+      text: u.status === 'disabled' ? '启用' : '停用',
+    });
+    toggle.addEventListener('click', function () {
+      setUserStatus(u.object_id, u.status === 'disabled' ? 'active' : 'disabled');
+    });
+    const reset = el('button', { type: 'button', text: '重置口令' });
+    reset.addEventListener('click', function () { resetUser(u.object_id); });
+    ops.appendChild(toggle);
+    ops.appendChild(reset);
+    tr.appendChild(ops);
+    table.appendChild(tr);
+  });
+  box.appendChild(table);
+}
+
+async function loadUsers() {
+  const errBox = $('usrErr');
+  showBanner(errBox, null);
+  try {
+    const body = await apiGet('/api/users', withGroup({}));
+    renderUsers(body);
+    setFoldState('usrSum', arr(body, 'users').length + ' 个账号', 'ok');
+  } catch (e) {
+    showBanner(errBox, '账号列表加载失败：' + ((e && e.message) ? e.message : String(e)));
+    setFoldState('usrSum', '加载失败', 'error');
+  }
+}
+
+function showOneTimePassword(user) {
+  const box = $('usrBox');
+  if (!box || !user || !user.password) return;
+  box.appendChild(el('p', {
+    cls: 'banner error',
+    text: '🔴 ' + user.login + ' 的一次性口令：' + user.password + '（只显示这一次，请现在保存）',
+  }));
+}
+
+async function createUser() {
+  const errBox = $('usrErr');
+  showBanner(errBox, null);
+  const name = ($('usrName') && $('usrName').value || '').trim();
+  const login = ($('usrLogin') && $('usrLogin').value || '').trim();
+  if (!name || !login) {
+    showBanner(errBox, '姓名与登录名都要填。');
+    return;
+  }
+  try {
+    const body = await apiPost('/api/users', withGroup({}), {
+      name: name, login: login,
+      role: ($('usrRole') && $('usrRole').value) || 'teacher',
+    });
+    if ($('usrName')) $('usrName').value = '';
+    if ($('usrLogin')) $('usrLogin').value = '';
+    await loadUsers();
+    showOneTimePassword(body && body.user);
+  } catch (e) {
+    showBanner(errBox, '新建失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function setUserStatus(objectId, status) {
+  const errBox = $('usrErr');
+  showBanner(errBox, null);
+  try {
+    await apiPost('/api/users/status', withGroup({}), { object_id: objectId, status: status });
+    await loadUsers();
+  } catch (e) {
+    showBanner(errBox, '操作失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function resetUser(objectId) {
+  const errBox = $('usrErr');
+  showBanner(errBox, null);
+  try {
+    const body = await apiPost('/api/users/reset', withGroup({}), { object_id: objectId });
+    await loadUsers();
+    showOneTimePassword(body && body.user);
+  } catch (e) {
+    showBanner(errBox, '重置失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+function bindUsers() {
+  const details = $('usrDetails');
+  if (details) {
+    details.addEventListener('toggle', function () {
+      if (details.open && !details.dataset.loaded) {
+        details.dataset.loaded = '1';
+        loadUsers();
+      }
+    });
+  }
+  const btn = $('usrBtn');
+  if (btn) btn.addEventListener('click', createUser);
+}
+
+document.addEventListener('DOMContentLoaded', bindUsers);

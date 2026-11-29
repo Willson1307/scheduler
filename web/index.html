@@ -17,7 +17,7 @@
 <title>时之交响 TimeSymphony · 课表与活动调度</title>
 <!-- 标签页图标：相对路径 + 同一版本号（与 app.js 一起被 ASSET_VERSION 驱动）。
      带 type="image/svg+xml" 让浏览器直接按 SVG 解析，不必靠嗅探。 -->
-<link rel="icon" type="image/png" href="favicon.png?v=20261231">
+<link rel="icon" type="image/png" href="favicon.png?v=20270101">
 <style>
   /* ===== 设计令牌：集中在此，页面其余处只引用变量 =====
      中文学术风格：白底、深蓝主色、红色系标冲突；无动画（现场投影可能不稳）。 */
@@ -1569,6 +1569,45 @@
     </details>
   </section>
 
+
+<!-- ---------- 账号管理（2026-11-29 卡 C2） ----------
+     🔴 可见范围由服务端决定（授权组的 user 后代 + 在组上有授权的账号 + 自己），
+        前端**不做过滤**：多列一个就是越权，少列一个用户就以为账号丢了。
+     🔴 一次性口令只在响应出现一次：拿到就立刻显示并提示「现在保存」。 -->
+  <section id="secUsers">
+    <div class="sec-head">
+      <h2>账号管理 <span class="hint">新建 / 停用 / 重置口令（仅 own 档）</span></h2>
+      <span id="usrSum" class="fold-state">尚未加载</span>
+    </div>
+    <div id="usrErr" class="banner error" role="alert" hidden></div>
+    <details id="usrDetails" class="fold">
+      <summary>展开账号列表</summary>
+      <div class="slot-form">
+        <div class="field">
+          <label for="usrName">姓名</label>
+          <input id="usrName" type="text" maxlength="64" placeholder="李老师">
+        </div>
+        <div class="field">
+          <label for="usrLogin">登录名</label>
+          <input id="usrLogin" type="text" maxlength="64" placeholder="li_laoshi">
+        </div>
+        <div class="field">
+          <label for="usrRole">角色</label>
+          <select id="usrRole">
+            <option value="teacher">教师</option>
+            <option value="student">学生</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>&nbsp;</label>
+          <button id="usrBtn" class="primary" type="button">新建账号</button>
+        </div>
+      </div>
+      <p class="note">新建与重置都会生成一次性口令（只在结果里出现一次），该账号首次登录必须先改密。</p>
+      <div id="usrBox"><div class="empty">尚未加载账号。</div></div>
+    </details>
+  </section>
+
 <section id="secResult">
     <h2>消解结果 <span class="hint">消解前后对比</span>
       <span id="resSum" class="fold-state">尚未执行消解</span></h2>
@@ -1713,8 +1752,8 @@
 <!-- 版本号唯一来源 = src/server/config.py 的 ASSET_VERSION；本文件三处 ?v= 必须与它一致。
      版本沿革写在 config.py 的注释里（服务端文件，不会随页面下发）。
      ⛔ 不要在这里记流水：这是 HTML 注释，闭合符写错一行就会整段漏到页面上（2026-11-13 已踩过）。 -->
-<script src="brand-icon.js?v=20261231"></script>
-<script src="app.js?v=20261231"></script>
+<script src="brand-icon.js?v=20270101"></script>
+<script src="app.js?v=20270101"></script>
 
 <!-- 打印容器（卡 B3）：平时 display:none，点「打印」时由 app.js 填充，@media print 里才显示 -->
 <div id="printRoot" aria-hidden="true"></div>

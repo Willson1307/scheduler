@@ -128,6 +128,11 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/password"),
     # 退出登录 / 令牌吊销（卡 C3）
     ("POST", "/api/logout"),
+    # 账号管理（卡 C2）：四条
+    ("GET", "/api/users"),
+    ("POST", "/api/users"),
+    ("POST", "/api/users/status"),
+    ("POST", "/api/users/reset"),
 })
 
 CHECKS: list[tuple[str, bool, str]] = []  # (名称, 是否通过, 说明)
