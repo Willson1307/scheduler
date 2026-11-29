@@ -5259,3 +5259,200 @@ function mountFeatureTips() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+
+/* =============================================================================
+ * 13. 导入对象与名单（POST /api/import/objects，2026-11-29 卡 P0-1）
+ * -----------------------------------------------------------------------------
+ * ⚠️ 分段编号说明：本文件的分段编号已经冲突（两个 11.、两个 12.、两个 10.9），
+ *    本轮**不重编号**（重编号会让 review 分不清「改了哪里」和「只是挪了位置」）。
+ *    新代码一律接在文件末尾，这段用 13. 表示「追加在最后」。
+ *
+ * 为什么单独一条请求、不套 apiPost：同 10.8b —— 发的是 CSV **原始字节**，
+ * 编码（UTF-8 / GB18030）必须由服务端判；前端先 decode 就再也救不回 GB18030。
+ *
+ * 🔴 四条硬约束：
+ *   1. 默认只预检（?dry_run=true）：一次误点就把整校名单灌进正式库，比多点一次贵得多。
+ *   2. 顺序即契约：班级 → 教师 → 学生 → 场地。依赖项不存在时后端回行号，
+ *      前端只负责如实显示，不做任何「自动补一下」的聪明事。
+ *   3. 初始口令只在响应里出现一次：必须当场渲染 + 明确提示「现在保存」。
+ *   4. 被截断（truncated）不是失败：要告诉用户「还剩多少行、从第几行继续」。
+ * ========================================================================== */
+
+/** 后端两种错误形状统一成 [{line, message}]（与 10.8b 的 importErrorsOf 同口径）。 */
+function objImportErrorLines(body, status) {
+  const list = (body && Array.isArray(body.errors)) ? body.errors : [];
+  if (list.length) return list;
+  const msg = extractMessage(body);
+  return [{ line: 0, message: msg || ('HTTP ' + status) }];
+}
+
+/** 结果面板：计数 + 可执行提示 + 跳过提示 + 一次性口令。 */
+function renderObjectImportResult(body, dryRun) {
+  const box = $('objBox');
+  if (!box) return;
+  clear(box);
+  const created = (body && typeof body.created === 'number') ? body.created : 0;
+  const skipped = (body && typeof body.skipped === 'number') ? body.skipped : 0;
+  const grants = (body && typeof body.grants === 'number') ? body.grants : 0;
+  const verb = dryRun ? '预检通过：将新建 ' : '导入完成：已新建 ';
+  let summary = verb + created + ' 个对象';
+  if (skipped) summary += '，跳过 ' + skipped + ' 条（已存在）';
+  if (grants) summary += '，新增授权 ' + grants + ' 条';
+  box.appendChild(el('p', { cls: 'banner ok', text: summary + '。' }));
+
+  // 截断：必须给「从第几行继续」，只说「超限」等于让用户自己猜
+  if (body && body.truncated && body.next_hint) {
+    box.appendChild(el('p', { cls: 'banner error', text: body.next_hint }));
+  }
+
+  const warns = (body && Array.isArray(body.warnings)) ? body.warnings : [];
+  if (warns.length) {
+    box.appendChild(el('p', { cls: 'note', text: '以下 ' + warns.length + ' 条被跳过（不是失败，但请核对）：' }));
+    const ul = el('ul');
+    warns.forEach(function (w) {
+      const line = (w && w.line) ? ('第 ' + w.line + ' 行：') : '';
+      ul.appendChild(el('li', { text: line + ((w && w.message) || '') }));
+    });
+    box.appendChild(ul);
+  }
+
+  const creds = (body && Array.isArray(body.credentials)) ? body.credentials : [];
+  if (creds.length) {
+    box.appendChild(el('p', {
+      cls: 'banner error',
+      text: '🔴 初始口令只显示这一次，请现在复制保存并转告本人（关掉页面就查不回来了）。',
+    }));
+    const table = el('table', { cls: 'grid' });
+    const head = el('tr');
+    head.appendChild(el('th', { text: '登录名' }));
+    head.appendChild(el('th', { text: '初始口令' }));
+    table.appendChild(head);
+    creds.forEach(function (c) {
+      const tr = el('tr');
+      tr.appendChild(el('td', { text: (c && c.login) || '' }));
+      tr.appendChild(el('td', { text: (c && c.password) || '' }));
+      table.appendChild(tr);
+    });
+    box.appendChild(table);
+  }
+
+  if (!dryRun && created) {
+    box.appendChild(el('p', { cls: 'note', text: '下一步：先刷新组列表再切组，新对象才出现在下拉里。' }));
+  }
+}
+
+/** 下载模板：后端回 JSON（content 为 CSV 全文），这里造 Blob 触发浏览器下载。 */
+async function downloadImportTemplate() {
+  const errBox = $('objErr');
+  showBanner(errBox, null);
+  const t = ($('objType') && $('objType').value) || 'classes';
+  try {
+    const body = await apiGet('/api/import/template', { type: t });
+    // 🔴 必须带 BOM（\ufeff）：否则 Excel 双击打开中文全乱码，老师会以为模板本身是坏的
+    const blob = new Blob(['\ufeff' + ((body && body.content) || '')], {
+      type: 'text/csv;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (body && body.filename) || ('导入模板-' + t + '.csv');
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    showBanner(errBox, '模板下载失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function runObjectImport() {
+  const btn = $('objBtn');
+  const errBox = $('objErr');
+  const box = $('objBox');
+  showBanner(errBox, null);
+
+  if (USE_MOCK) {
+    showBanner(errBox, '离线演示（mock）不支持导入：本功能需连真实服务。');
+    return;
+  }
+  const type = ($('objType') && $('objType').value) || '';
+  if (!type) {
+    showBanner(errBox, '请先选择导入类型。');
+    return;
+  }
+  const file = ($('objFile') && $('objFile').files) ? $('objFile').files[0] : null;
+  if (!file) {
+    showBanner(errBox, '请先选择一个 CSV 文件。');
+    return;
+  }
+  // .xlsx 是压缩包，服务端解不出编码只会回「编码不对」——在这里先拦住，说人话
+  const lower = (file.name || '').toLowerCase();
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
+    showBanner(errBox, '这是 Excel 工作簿，不是 CSV：请在 Excel 里「另存为 → CSV UTF-8」后再导入。');
+    return;
+  }
+  if (file.size > 1024 * 1024) {
+    showBanner(errBox, '文件 ' + Math.ceil(file.size / 1024) + 'KB 超过 1MB 上限，请拆分后分批导入。');
+    return;
+  }
+  const dryRun = !($('objCommit') && $('objCommit').checked);
+
+  btn.disabled = true;
+  btn.textContent = dryRun ? '预检中…' : '导入中…';
+  setFoldState('objSum', dryRun ? '预检中…' : '导入中…', '');
+  try {
+    const buf = await file.arrayBuffer();
+    const url = new URL('/api/import/objects', window.location.origin);
+    url.searchParams.set('type', type);
+    url.searchParams.set('dry_run', dryRun ? 'true' : 'false');
+    if (state.groupId) url.searchParams.set('group', state.groupId);
+    let res;
+    try {
+      res = await fetch(url.toString(), {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'text/csv', Accept: 'application/json' }),
+        body: buf,
+      });
+    } catch (netErr) {
+      throw new Error('请求被中断：最常见原因是文件超过 1MB（服务端上限），也可能是服务不可达。');
+    }
+    let body = null;
+    try { body = await readBody(res); } catch (parseErr) { body = null; }
+    if (!res.ok) throwHttpError(res, body, !!state.token);
+    renderObjectImportResult(body, dryRun);
+    const created = (body && typeof body.created === 'number') ? body.created : 0;
+    setFoldState(
+      'objSum',
+      (dryRun ? ('预检通过 ' + created + ' 条') : ('已新建 ' + created + ' 个')),
+      'ok'
+    );
+    openFold('objDetails');
+  } catch (e) {
+    const errs = (e && e.status)
+      ? objImportErrorLines(e.body, e.status)
+      : [{ line: 0, message: (e && e.message) ? e.message : String(e) }];
+    showBanner(errBox, '导入未执行：' + errs.length + ' 处问题，原因逐条列在下方。');
+    clear(box);
+    const ul = el('ul');
+    errs.forEach(function (it) {
+      const line = (it && it.line) ? ('第 ' + it.line + ' 行：') : '';
+      ul.appendChild(el('li', { text: line + ((it && it.message) || '') }));
+    });
+    box.appendChild(ul);
+    openFold('objDetails');
+    setFoldState('objSum', '导入失败，见逐行说明', 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '开始导入';
+  }
+}
+
+/** 绑定入口。单独一个函数：DOMContentLoaded 里挂一次，避免与 bindEvents 抢顺序。 */
+function bindObjectImport() {
+  const runBtn = $('objBtn');
+  if (runBtn) runBtn.addEventListener('click', runObjectImport);
+  const tplBtn = $('objTplBtn');
+  if (tplBtn) tplBtn.addEventListener('click', downloadImportTemplate);
+}
+
+document.addEventListener('DOMContentLoaded', bindObjectImport);

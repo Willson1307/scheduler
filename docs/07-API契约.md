@@ -679,6 +679,54 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 
 ---
 
+## 16. 对象与名单导入 + 导入模板（2026-11-29，卡 P0-1 / P0-4）
+
+> 一条路由、路径固定、`type` 走 query —— **不做路径参数**（R6.2：`/api/x/<id>/y`
+> 这类路由注册不上，表现为 404 静默）。也不复用 `/api/import/csv` 自动判表头：
+> `「班级,教师,课程,…」` 与 `「班级,名称,…」` 开头一样，sniff 判错会把对象写进日程
+> （或反过来），而两条写路径的权限档位不同，出错只报「契约不符」，查不出来。
+
+### 16.1 `POST /api/import/objects?type=classes|teachers|students|resources`
+
+请求体 = CSV **原始字节**（与 §15 形态 B 同口径：先 `utf-8-sig`、失败退 `gb18030`）。
+`dry_run` 缺省 **true**（只预演、库内 0 条新增）；写库必须显式 `?dry_run=false`。
+
+| type | 列（第一个为必填） | 落库 |
+|---|---|---|
+| `classes` | `名称`、`上级`(可选) | `objects(kind='group')`；上级为空挂「全校」根组；`object_edges` 父边 |
+| `teachers` | `姓名`、`登录名`、`所属组` | `objects(kind='user')` + `users`(role=teacher) + `group_roles`(own，有效档 = propose) |
+| `students` | `姓名`、`班级` | `objects(kind='user')` + 挂到班级下；**不建登录账号** |
+| `resources` | `名称`、`资源类型`(可选)、`容量`(可选) | `objects(kind='resource', capacity, resource_type)` |
+
+| 项 | 内容 |
+|---|---|
+| 鉴权 | `@require_auth`；未登录 **401** |
+| 权限 | 该组 **own** 档（`b_import_common.require_own`）。教师天花板 `propose` ⇒ 教师**永远 403**。改组织树比改课表更敏感：一条错误的学生导入会让后续按名字解析的课表全部指向错的人 |
+| 组织隔离 | `K.resolve_authorized_org` 定组与 org；跨组织 **403**（不是空集合） |
+| 导入顺序 | **班级 → 教师 → 学生 → 场地**（`b_import_common.IMPORT_ORDER`）。依赖项必须先导：学生依赖班级、教师依赖组 |
+| 🔴 不自动建上级 | 学生表里出现不存在的班级、班级表里出现不存在的上级 → **400 并指行号**，整份不写。隐式创建会让一个错别字多出一个垃圾班级，事后只能人工清 |
+| 同文件内引用 | `classes` 的「上级」可引用**本文件更靠前**的行；引用后面的行 → 400 并提示「请把上级排在前面」（结果可预期，不靠多跑几遍） |
+| 幂等 | 同名（同父）已存在 → **跳过并计数**，不重复建、不报错。`teachers` 以 `登录名` 为键；同一人多组写多行（跳过计数 +1，但**授权补齐**） |
+| 上限 | 请求体 **1MB**（超限 **413**）；数据行 **2000**：超过时**先写前 2000 行**并返回 `truncated:true` + `next_hint`，**不是 400 拦死**（整学期 30 班 × 9 科 ≈ 1350 行已贴边）。前端按 1500 行切片推进 |
+| 成功响应 | `200 {"ok":true,"dry_run":bool,"type":"...","created":N,"skipped":M,"grants":G,"truncated":bool,"total_rows":T,"encoding":"...","errors":[],"warnings":[{line,message}],"credentials":[{login,password}],"next_hint":str|null}` |
+| 行错误响应 | `400 {"ok":false,...,"errors":[{"line":N,"message":"..."}]}` —— 任一行错就列**全部**错误行；库内 0 条新增 |
+| 🔴 初始口令 | `teachers` 的初始口令由系统随机生成，**只在 `dry_run=false` 的响应里出现一次**，不入库明文、不写日志、不进预演结果（预演口令不会落库，给了会误导）。导入者须当场转告本人 |
+| 审计 | 每次真实写入记一条 `import_events`（谁导的 / 类型 / created / skipped / failed）。**不写 `event_log`**：那是试用采集表（`org_kind` 只认 trial/demo），混进去会污染章程第八条(六)的资格项数据。审计**只记数量**，不记姓名/班级名/登录名（R10.8） |
+| 表结构 | `objects` 新增 `resource_type`（ADD COLUMN，R7.3 允许）；`import_events` 为 CREATE TABLE。旧库靠 `b_import_common.ensure_import_tables` 的 PRAGMA 探测补列，连跑两次结果一致 |
+
+### 16.2 `GET /api/import/template?type=schedules|classes|teachers|students|resources`
+
+| 项 | 内容 |
+|---|---|
+| 鉴权 | `@require_auth`；401 |
+| 响应 | `200 {"ok":true,"type":"...","filename":"导入模板-<type>.csv","encoding":"utf-8-sig","content":"<CSV 全文>"}` |
+| 内容 | 表头 + 1 行示例 + `#` 开头的取值说明行。说明行在导入时被 `parse_table` 跳过，所以「照模板填」不会报错 |
+| 为什么用 JSON 回传 | `http_api` 只有 `_send_json` 一条出口（R5.3 签名固定），不为此改分发层；前端用 `content` 造 Blob 下载，体验与直出附件一致 |
+| ⚠️ 编码 | 前端写 Blob 必须用 `utf-8-sig`（带 BOM），否则 Excel 双击打开中文全乱码，老师会以为模板是坏的 |
+| 取值说明 | `schedules` 模板明确写清「星期」可写 **`周五`** 或 **`5`**（1=周一 … 7=周日），两种写法等价 |
+
+---
+
 ## 变更记录
 
 | 日期 | 变更 | 谁改的 |
@@ -690,3 +738,4 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-13 | **新增 §13 组织公告**（`GET\|POST\|DELETE /api/announcements`，卡 rTVvb8）：每组织恒一条（upsert）、`own` 档可写、组织隔离、`announcement: null` 语义、`already_inactive` 幂等、`body_md` 原样不转义。纯追加，§1–§12 未改 | 队长（AI 辅助） |
 | 2026-11-15 | **新增 §14 审批流读取侧可见性**（卡 rRK0Q5）：`GET /api/approvals` 与 `GET /api/approvals/events` 补可见性口径——本人或档位严格高于提出人（与只批下级同源），修复教师B 能看到教师A 改课申请的读取侧越权。纯追加，接口签名与响应结构未改 | 后端（张晋嘉，AI 辅助） |
 | 2026-11-28 | **新增 §15 `POST /api/import/csv`**（卡 import-ui）：接口 2026-11 就合进 `main` 但契约缺条目，本次按代码实际行为补记（两形态请求体 / 仅 own 档 / 1MB+2000 行上限 / dry_run 缺省 true / 400 两种错误形状 / 62 天截断 advisory）。纯追加，实现一行未改；同批给 doctor 白名单补登记该路由 | 队长（AI 辅助） |
+| 2026-11-29 | **新增 §16 对象与名单导入 + 导入模板**（卡 P0-1 / P0-4）：`POST /api/import/objects?type=` 一条路由四种类型（classes/teachers/students/resources），`GET /api/import/template?type=` 出带取值说明的模板；含「不自动建上级」「同名跳过并计数」「超 2000 行截断而非 400」「初始口令只在响应出现一次」「审计写 import_events 不写 event_log」五条硬口径。纯追加，§15 及更早小节未改；同批给 doctor 白名单补登记两条路由 | 队长（AI 辅助） |

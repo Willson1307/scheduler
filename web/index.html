@@ -17,7 +17,7 @@
 <title>时之交响 TimeSymphony · 课表与活动调度</title>
 <!-- 标签页图标：相对路径 + 同一版本号（与 app.js 一起被 ASSET_VERSION 驱动）。
      带 type="image/svg+xml" 让浏览器直接按 SVG 解析，不必靠嗅探。 -->
-<link rel="icon" type="image/png" href="favicon.png?v=20261222">
+<link rel="icon" type="image/png" href="favicon.png?v=20261223">
 <style>
   /* ===== 设计令牌：集中在此，页面其余处只引用变量 =====
      中文学术风格：白底、深蓝主色、红色系标冲突；无动画（现场投影可能不稳）。 */
@@ -1386,6 +1386,51 @@
     </details>
   </section>
 
+<!-- ---------- 导入对象（POST /api/import/objects，2026-11-29 卡 P0-1） ----------
+     🔴 顺序即契约：班级 → 教师 → 学生 → 场地。选错顺序后端会回「依赖不存在」
+        并指行号（不会自动建上级：一个错别字就会多出一个垃圾班级，事后只能人工清）。
+     🔴 权限不由前端推：只有 own 档能导（教师天花板 propose → 后端 403），
+        按钮一律可点，被拒就如实显示 403 原文（AGENTS §8 第 7 条）。
+     🔴 初始口令只出现一次：教师导完立刻渲染并提示「现在保存」，关掉就看不到了。 -->
+  <section id="secObjImport">
+    <div class="sec-head">
+      <h2>导入对象与名单 <span class="hint">班级 → 教师 → 学生 → 场地（按这个顺序导）</span></h2>
+      <span id="objSum" class="fold-state">尚未导入</span>
+    </div>
+    <div id="objErr" class="banner error" role="alert" aria-live="assertive" hidden></div>
+    <details id="objDetails" class="fold">
+      <summary>展开导入表单</summary>
+      <div class="slot-form">
+        <div class="field">
+          <label for="objType">导入类型</label>
+          <select id="objType">
+            <option value="classes">班级（名称、上级）</option>
+            <option value="teachers">教师（姓名、登录名、所属组）</option>
+            <option value="students">学生（姓名、班级）</option>
+            <option value="resources">场地（名称、资源类型、容量）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="objFile">选择 CSV 文件</label>
+          <input id="objFile" type="file" accept=".csv,text/csv">
+        </div>
+        <div class="field">
+          <label for="objCommit">写入模式</label>
+          <label><input id="objCommit" type="checkbox"> 确认写入数据库（不勾＝只预检）</label>
+        </div>
+        <div class="field">
+          <label>&nbsp;</label>
+          <button id="objTplBtn" type="button">下载模板</button>
+          <button id="objBtn" class="primary" type="button">开始导入</button>
+        </div>
+      </div>
+      <p class="note">模板里以 # 开头的行是取值说明，导入时自动跳过，可以整段保留。
+        上级 / 班级必须已在系统里（不会自动创建）；同名同父已存在会跳过并计数。
+        一次最多 2000 行、文件不超过 1MB；.xlsx 请先「另存为 CSV」。</p>
+      <div id="objBox"><div class="empty">尚未导入。</div></div>
+    </details>
+  </section>
+
 <section id="secResult">
     <h2>消解结果 <span class="hint">消解前后对比</span>
       <span id="resSum" class="fold-state">尚未执行消解</span></h2>
@@ -1530,7 +1575,7 @@
 <!-- 版本号唯一来源 = src/server/config.py 的 ASSET_VERSION；本文件三处 ?v= 必须与它一致。
      版本沿革写在 config.py 的注释里（服务端文件，不会随页面下发）。
      ⛔ 不要在这里记流水：这是 HTML 注释，闭合符写错一行就会整段漏到页面上（2026-11-13 已踩过）。 -->
-<script src="brand-icon.js?v=20261222"></script>
-<script src="app.js?v=20261222"></script>
+<script src="brand-icon.js?v=20261223"></script>
+<script src="app.js?v=20261223"></script>
 </body>
 </html>
