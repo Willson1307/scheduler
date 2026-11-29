@@ -197,6 +197,9 @@ def login(method: str, path: str, query: dict, body: bytes, headers: dict, conte
         )
         # default_group_id（勘误3）
         default_gid = authz.default_group_id(conn, user["id"])
+        # C1：是否必须先改初始密码。**只放顶层**——`user` 的键集被
+        # tests/test_server_auth.py 严格断言为 {id, login, global_role}，不能塞进去。
+        must_change = bool(user.get("must_change_password") or 0)
     finally:
         conn.close()
 
@@ -208,6 +211,7 @@ def login(method: str, path: str, query: dict, body: bytes, headers: dict, conte
             "global_role": user["role"],  # users.role → 契约 global_role
         },
         "default_group_id": default_gid,
+        "must_change_password": must_change,
     }
 
 

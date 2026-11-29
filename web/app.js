@@ -682,6 +682,13 @@ function throwHttpError(res, body, sentToken) {
   // rrr4vM：把原始响应体挂上——409 的结构化 exception_id 在里面，
   // 前端不必再从 message 字符串里正则抠（抠法留作兜底）。
   err.body = body;
+  // C1：未改密账号的 403 与「组权限丢失」是两件事。
+  // 在这里统一标记并弹改密层，调用方的 fallbackGroup403 看到 pwdRequired 就跳过，
+  // 否则会「清组 → 回退 → 再 403 → 再清组」循环，表现为功能时好时坏。
+  if (res.status === 403 && extractCode(body) === 'password_change_required') {
+    err.pwdRequired = true;
+    openForcePwd();
+  }
   throw err;
 }
 
@@ -792,6 +799,8 @@ function extractMessage(body) {
  */
 function extractCode(body) {
   if (!body || typeof body !== 'object') return null;
+  // C1：未改密/改密相关错误码放在**顶层** code（也可能同时出现在 error.code 里）
+  if (typeof body.code === 'string') return body.code;
   const e = body.error;
   if (e && typeof e === 'object' && typeof e.code === 'string') return e.code;
   return null;
@@ -1883,6 +1892,7 @@ async function doLogin() {
   btn.disabled = true;
   const epoch = state.authEpoch;   // 登录在途时用户点了退出 / 会话超时 → 晚到响应必须丢弃
   let ok = false;
+  let needPwdChange = false;   // C1：初始口令账号先改密，再由弹层触发 loadAll
   try {
     const body = await apiPost('/api/login', {}, { login: name, password: pwd });
     if (epoch !== state.authEpoch) return;
@@ -1903,6 +1913,8 @@ async function doLogin() {
     ok = true;
     // 记住登录名（只记名，不记口令）。存储被禁时静默跳过 —— 不影响本次登录。
     try { const ls = _ls(); if (ls) ls.setItem(LAST_LOGIN_KEY, name); } catch (e) { /* 隐私模式 */ }
+    // C1：初始口令账号先弹改密层（改完由弹层自己 loadAll），不先进主界面再报 403
+    needPwdChange = afterLoginPwdCheck(body);
   } catch (e) {
     if (epoch !== state.authEpoch) return;
     // 🔴 2026-11-10 文案纠正：原文写「连续失败 5 次将锁定 15 分钟」——
@@ -1920,7 +1932,7 @@ async function doLogin() {
   }
   // 🔴 取数放在 try 之外：loadAll 失败不能显示成「登录失败」，
   //    否则会出现「提示登录失败，但本机其实已有有效凭证」的自相矛盾。
-  if (ok) await loadAll();
+  if (ok && !needPwdChange) await loadAll();
 }
 
 /** 组切换器。只列有授权的组——后端不返回未授权的组，前端不做灰显（契约 §2）。 */
@@ -2131,6 +2143,8 @@ async function loadAll(retried) {
     if (!sessionOk()) return false;
     // 403 ＝ 这个组没权限（不是登出）：回退一次再重跑
     if (e.status === 403 && !retried) {
+      // C1：未改密导致的 403 不是「组权限丢失」，不能清组回退（会死循环）
+      if (e.pwdRequired) return false;
       fallbackGroup403();
       return loadAll(true);
     }
@@ -2145,6 +2159,8 @@ async function loadAll(retried) {
     if (!state.token) return false;
     if (!sessionOk()) return false;
     if (e.status === 403 && !retried) {
+      // C1：未改密导致的 403 不是「组权限丢失」，不能清组回退（会死循环）
+      if (e.pwdRequired) return false;
       fallbackGroup403();
       return loadAll(true);
     }
@@ -5962,3 +5978,88 @@ function bindExportPrint() {
 }
 
 document.addEventListener('DOMContentLoaded', bindExportPrint);
+
+/* =============================================================================
+ * 16. 强制改密（2026-11-29 卡 C1）
+ * -----------------------------------------------------------------------------
+ * 为什么要弹层而不是「跳到一个改密页」：本项目是单页，不做多页跳转（AGENTS §8）。
+ *
+ * 🔴 关键：后端是**真闸门**（未改密账号的写请求一律 403 + code=password_change_required），
+ *    前端弹层只是让用户有路可走。只做前端拦截等于没做 —— 绕过页面直接调接口照样能写。
+ * ========================================================================== */
+
+let pwdModal = null;
+
+function closeForcePwd() {
+  if (pwdModal) {
+    closeModal(pwdModal);
+    pwdModal = null;
+  }
+}
+
+/** 弹出强制改密层（重复调用不会叠加）。 */
+function openForcePwd() {
+  if (pwdModal) return;
+  const refs = modalOverlay();
+  pwdModal = refs.ov;
+  const box = refs.box;
+
+  box.appendChild(el('h3', { text: '请先修改初始密码' }));
+  box.appendChild(el('p', {
+    cls: 'note',
+    text: '初始口令是一次性的，改完才能改课表/导入/审批等写操作（浏览不受影响）。',
+  }));
+
+  const errBox = el('div', { cls: 'banner error', attrs: { role: 'alert', hidden: 'hidden' } });
+  const oldI = el('input', { attrs: { type: 'password', placeholder: '当前口令', autocomplete: 'current-password' } });
+  const newI = el('input', { attrs: { type: 'password', placeholder: '新口令（至少 8 位，字母/数字/符号任两类）', autocomplete: 'new-password' } });
+  const repI = el('input', { attrs: { type: 'password', placeholder: '再输一次新口令', autocomplete: 'new-password' } });
+  [oldI, newI, repI].forEach(function (node) {
+    const wrap = el('div', { cls: 'field' });
+    wrap.appendChild(node);
+    box.appendChild(wrap);
+  });
+
+  const btn = el('button', { cls: 'primary', attrs: { type: 'button' }, text: '保存新口令' });
+  btn.addEventListener('click', async function () {
+    showBanner(errBox, null);
+    if (!oldI.value || !newI.value) {
+      showBanner(errBox, '当前口令与新口令都要填。');
+      return;
+    }
+    if (newI.value !== repI.value) {
+      showBanner(errBox, '两次输入的新口令不一致。');
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const body = await apiPost('/api/password', {}, { old: oldI.value, new: newI.value });
+      if (body && body.token) {
+        state.token = body.token;
+        saveAuth();          // 换掉本地令牌，避免继续用旧的那个
+      }
+      closeForcePwd();
+      setStatus('ok', '口令已更新');
+      await loadAll();       // 改完立刻能写：重新拉一遍，按钮状态跟着刷新
+    } catch (e) {
+      showBanner(errBox, (e && e.message) ? e.message : String(e));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  box.appendChild(btn);
+
+  box.appendChild(el('p', {
+    cls: 'note',
+    text: '提示：口令不要用生日或姓名。忘了口令请联系管理员重置（重置后会再要求改密）。',
+  }));
+}
+
+/** 登录成功后若 must_change_password，直接弹改密层（不先进主界面再报错）。 */
+function afterLoginPwdCheck(body) {
+  if (body && body.must_change_password) {
+    openForcePwd();
+    return true;
+  }
+  return false;
+}

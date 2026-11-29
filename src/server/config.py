@@ -127,7 +127,7 @@ from scheduler.seeds import seed_demo  # noqa: E402
 #: 2026-11-28（卡 import-ui）：后端 /api/import/csv 早已可用，但页面上没有入口
 #:    ——「学校用不起来」的真因是这一条。新增「批量导入」区块（默认只预检），
 #:    改了 app.js 与 index.html，三处 ?v= 一起到 **20261222**。
-ASSET_VERSION = "20261229"
+ASSET_VERSION = "20261230"
 
 #: 产品版本（**给人看**：关于弹层 / 材料 / 答辩口径）。
 #:
@@ -291,6 +291,27 @@ def open_db() -> sqlite3.Connection:
 # 数据库准备（含 B1 两条红线）
 # ---------------------------------------------------------------------------
 
+def ensure_user_columns(conn: sqlite3.Connection) -> int:
+    """给旧库补 `users.must_change_password`（幂等，返回本次补了几列）。
+
+    为什么需要：`init_db` 只在**库文件不存在**时建表，已存在的 data/*.db
+    （demo/trial）不会因为 schema.sql 加了一列就自动有 —— 首登改密闸门要读它，
+    缺列会让所有请求 500，而 /api/health 仍 200（假绿灯）。
+    做法与 b_import_common.ensure_import_tables 同一范式：PRAGMA 探测 + ADD COLUMN，
+    ⛔ 不用 try/except pass —— 那会把列名拼错一起吞掉。
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+    added = 0
+    if "must_change_password" not in cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0"
+        )
+        added += 1
+    if added:
+        conn.commit()
+    return added
+
+
 def ensure_weekend_slots(conn: sqlite3.Connection) -> int:
     """为每个组织的周六（6）、周日（7）补槽位行，返回补入行数。
 
@@ -360,6 +381,7 @@ def ensure_database(cfg: ServerConfig) -> dict:
 
     conn = connect(cfg.db_path)
     try:
+        user_columns_added = ensure_user_columns(conn)
         weekend_added = ensure_weekend_slots(conn)
     finally:
         conn.close()
@@ -367,5 +389,6 @@ def ensure_database(cfg: ServerConfig) -> dict:
     return {
         "created": created,
         "weekend_slots_added": weekend_added,
+        "user_columns_added": user_columns_added,
         "db_path": cfg.db_path,
     }

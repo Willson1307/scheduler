@@ -124,32 +124,73 @@ def verify_token(token: str) -> dict | None:
     return payload
 
 
+def _user_flags(user_id: str) -> dict:
+    """一次查询取出账号状态（`status` / `must_change_password`）。
+
+    为什么合并：每请求都要判这两件事，分开查就是每请求两次往返。
+    判定刻意保守：**查不到用户行 / 库不可用 → 都按"正常"处理**
+    （测试里直接签发的老令牌、临时库连不上），
+    不因为「查不到」把所有人踢下线 —— 那比原缺陷更大的可用性事故。
+    """
+    empty = {"disabled": False, "must_change_password": False}
+    if not user_id:
+        return empty
+    try:
+        from . import config  # 延迟导入：避免 server 包初始化期的循环依赖
+
+        conn = config.open_db()
+    except Exception:
+        return empty
+    try:
+        row = conn.execute(
+            "SELECT status, must_change_password FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+    except Exception:
+        # 旧库还没补列（ALTER 未跑）时不能让所有人 500：退回只判 status
+        try:
+            row = conn.execute(
+                "SELECT status, 0 AS must_change_password FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+        except Exception:
+            return empty
+    finally:
+        conn.close()
+    if row is None:
+        return empty
+    return {
+        "disabled": row[0] == "disabled",
+        "must_change_password": bool(row[1]),
+    }
+
+
 def _account_disabled(user_id: str) -> bool:
     """账号是否已被停用（`users.status='disabled'`）。
 
     🔴 2026-11-13 补（外部审查发现）：令牌是**无状态**的，签发后不再回看数据库，
     于是「管理员停用账号」只挡住了新登录，**旧令牌仍能调接口、甚至写入数据**
     （实测：停用后新登录 401，旧令牌 `POST /api/import/csv` 返回 200 并新增 1 行）。
-
-    判定刻意保守：**只有明确查到 status='disabled' 才拒绝**。
-    用户行不存在（测试里直接签发的老令牌）或库暂时不可用 → 维持旧行为，
-    不因为「查不到」把所有人踢下线（那会造成比原缺陷更大的可用性事故）。
     """
-    if not user_id:
-        return False
-    try:
-        from . import config  # 延迟导入：避免 server 包初始化期的循环依赖
+    return _user_flags(user_id)["disabled"]
 
-        conn = config.open_db()
-    except Exception:
+
+#: 未改密账号**仍然允许**的写接口（枚举，没列到的一律拒绝）。
+#:
+#: · `POST /api/ping`：试用埋点，`event_log` 是采集表不是业务数据。把埋点一起堵掉，
+#:   试用期的使用数据会断流——而我们正需要这些数据判断功能有没有人用。
+#: · `POST /api/password`：**必须放行**，否则「要求改密」与「改密接口被拦」死锁，
+#:   用户永远走不出这个闸门（这不是放宽，是让闸门可解）。
+#: ⛔ 不要改成"排除法"：新加的写接口默认必须被拦住，漏一个就是越权写入。
+WRITE_WHITELIST_UNCHANGED_PASSWORD = frozenset({"/api/ping", "/api/password"})
+
+#: 只读方法（不需要"先改密"）
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _is_blocked_write(method: str, path: str) -> bool:
+    """这次请求是不是「未改密账号不许做的写入」。"""
+    if method in _READ_METHODS:
         return False
-    try:
-        row = conn.execute("SELECT status FROM users WHERE id = ?", (user_id,)).fetchone()
-    except Exception:
-        return False
-    finally:
-        conn.close()
-    return row is not None and row[0] == "disabled"
+    return path not in WRITE_WHITELIST_UNCHANGED_PASSWORD
 
 
 def resolve_context(headers: dict) -> dict | None:
@@ -157,6 +198,8 @@ def resolve_context(headers: dict) -> dict | None:
 
     约定（docs/07 通用约定）：Authorization: Bearer <token>。
     无/格式错/签名无效/**账号已停用** → None（由 require_auth 转 401）。
+    账号未改初始密码时：上下文里带 `must_change_password=True`，
+    由 `require_auth` 决定「读放行、写 403」。
     """
     auth_header = headers.get("authorization", "") or ""
     if not auth_header.startswith("Bearer "):
@@ -165,25 +208,34 @@ def resolve_context(headers: dict) -> dict | None:
     payload = verify_token(token)
     if payload is None:
         return None
-    # 🔴 令牌有效不等于账号有效：停用后旧令牌必须立刻失效（见 _account_disabled）
-    if _account_disabled(payload.get("user_id")):
+    flags = _user_flags(payload.get("user_id"))
+    # 🔴 令牌有效不等于账号有效：停用后旧令牌必须立刻失效
+    if flags["disabled"]:
         return None
+    payload["must_change_password"] = flags["must_change_password"]
     return payload
 
 
 def require_auth(fn: Callable[..., Any]) -> Callable[..., Any]:
     """装饰器：要求登录。未登录返回 (401, {"error":{"code","message"}})。
 
-    用法（api_*.py）：
-        @auth.require_auth
-        def handle(method, path, query, body, headers, context=None):
-            user_id = context["user_id"]
-            ...
+    🔴 同时是「未改初始密码」的唯一闸门：写请求返回 403 + 顶层 `code`。
+    为什么放在这里而不是逐个 handler 里加：
+      · 这是 40 多处 handler 的唯一公共入口，逐个加必然漏一个（漏的那个就是越权写入）；
+      · 白名单是**枚举**（只会拦得更多），新增写接口默认被挡住。
     """
     def wrapper(method: str, path: str, query: dict, body: bytes, headers: dict, context=None):
         ctx = resolve_context(headers)
         if ctx is None:
             return 401, {"error": {"code": "unauthorized", "message": "未登录或令牌无效"}}
+        if ctx.get("must_change_password") and _is_blocked_write(method, path):
+            return 403, {
+                "code": "password_change_required",
+                "error": {
+                    "code": "password_change_required",
+                    "message": "请先修改初始密码（仅 /api/password 可用），改完再操作。",
+                },
+            }
         return fn(method, path, query, body, headers, context=ctx)
 
     wrapper.__name__ = fn.__name__

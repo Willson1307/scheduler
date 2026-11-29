@@ -356,6 +356,11 @@ def _apply(
                 oid = create_object(conn, org_id, "user", item["name"])
                 password = _temp_password()
                 uid = create_user(conn, oid, login, password, role="teacher")
+                # C1：导入生成的是一次性口令 → 首次登录必须改密（否则临时口令长期有效）
+                conn.execute(
+                    "UPDATE users SET must_change_password = 1 WHERE id = ?", (uid,)
+                )
+                conn.commit()
                 teacher_ids[login] = (uid, oid)
                 out.created += 1
                 out.credentials.append({"login": login, "password": password})
