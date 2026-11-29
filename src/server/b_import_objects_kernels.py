@@ -448,9 +448,20 @@ def run_import_objects(
     header, rows = C.parse_table(csv_text)
     errors: list[dict] = []
 
+    def with_errors_csv(payload: dict) -> dict:
+        """B1：400 里补上「出错行原样 CSV」，让老师改完存回去就能重导。
+
+        只加在 400 上（200 不需要）；不加进 import_events —— 那是隐私红线。
+        """
+        payload["errors_csv"] = C.build_errors_csv(header, rows, errors)
+        payload["errors_filename"] = C.errors_filename(f"{object_type}-错误行")
+        return payload
+
     if not header:
         errors.append({"line": 1, "message": "CSV 为空：第一行必须是列名"})
-        return 400, _payload(object_type, dry_run, encoding, 0, 0, 0, errors, [], None, 0)
+        return 400, with_errors_csv(
+            _payload(object_type, dry_run, encoding, 0, 0, 0, errors, [], None, 0)
+        )
 
     missing = [c for c in spec.required if c not in header]
     if missing:
@@ -461,13 +472,16 @@ def run_import_objects(
             {"line": 1, "message": f"表头出现不认识的列（本接口不静默忽略未知列）：{'、'.join(unknown)}"}
         )
     if errors:
-        return 400, _payload(object_type, dry_run, encoding, 0, 0, 0, errors, [], None, len(rows))
+        return 400, with_errors_csv(
+            _payload(object_type, dry_run, encoding, 0, 0, 0, errors, [], None, len(rows))
+        )
 
     kept, truncated, total = C.take_batch(rows)
     plan, plan_errors = _plan(conn, org_id, object_type, header, kept)
     if plan_errors:
-        return 400, _payload(
-            object_type, dry_run, encoding, 0, 0, 0, plan_errors, [], None, total
+        errors.extend(plan_errors)   # 让 errors_csv 能看到具体是哪些行
+        return 400, with_errors_csv(
+            _payload(object_type, dry_run, encoding, 0, 0, 0, plan_errors, [], None, total)
         )
 
     if dry_run:

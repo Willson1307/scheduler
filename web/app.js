@@ -3626,6 +3626,36 @@ function csvBatches(buf, batchRows) {
   return out;
 }
 
+/**
+ * 通用 CSV 下载：把文本做成 Blob 触发浏览器下载（模板、错误行、课表导出共用）。
+ *
+ * 🔴 必须带 BOM（\ufeff）：否则 Excel 双击打开中文全是乱码，
+ *    老师会以为「导出坏了」。三处各写一遍必然有一处忘了 BOM，所以只留这一个。
+ */
+function downloadCsv(filename, content) {
+  const blob = new Blob(['\ufeff' + (content || '')], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || '导出.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+/** 错误列表下挂一个「下载错误行」按钮（后端 400 带了 errors_csv 才有）。 */
+function appendErrorsCsvButton(box, e) {
+  const body = (e && e.body) || null;
+  const csv = body && body.errors_csv;
+  if (!csv) return;
+  const btn = el('button', { type: 'button', text: '下载错误行（改完可直接重导）' });
+  btn.addEventListener('click', function () {
+    downloadCsv((body && body.errors_filename) || '导入错误行.csv', csv);
+  });
+  box.appendChild(btn);
+}
+
 /** 把后端两种错误形状统一成 [{line, message}]。 */
 function importErrorsOf(body, status) {
   const list = (body && Array.isArray(body.errors)) ? body.errors : [];
@@ -3744,6 +3774,8 @@ async function runImport() {
       btn.textContent = '导入中 ' + (i + 1) + '/' + batches.length + '…';
       const url = new URL('/api/import/csv', window.location.origin);
       url.searchParams.set('dry_run', dryRun ? 'true' : 'false');
+      // B1：把批偏移告诉后端，errors_csv 的「原文件行号」才能直接对上 Excel 行
+      url.searchParams.set('line_offset', String(i === 0 ? 0 : (b.firstLine - 2)));
       let res;
       try {
         res = await fetch(url.toString(), {
@@ -3792,6 +3824,7 @@ async function runImport() {
       ul.appendChild(el('li', { text: line + ((it && it.message) || '') }));
     });
     box.appendChild(ul);
+    appendErrorsCsvButton(box, e);
     openFold('impDetails');
     setFoldState('impSum', '导入失败，见逐行说明', 'error');
   } finally {
@@ -5473,18 +5506,8 @@ async function downloadImportTemplate() {
   const t = ($('objType') && $('objType').value) || 'classes';
   try {
     const body = await apiGet('/api/import/template', { type: t });
-    // 🔴 必须带 BOM（\ufeff）：否则 Excel 双击打开中文全乱码，老师会以为模板本身是坏的
-    const blob = new Blob(['\ufeff' + ((body && body.content) || '')], {
-      type: 'text/csv;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = (body && body.filename) || ('导入模板-' + t + '.csv');
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    // BOM 由 downloadCsv 统一补（三处下载共用，避免某一处忘了）
+    downloadCsv((body && body.filename) || ('导入模板-' + t + '.csv'), (body && body.content) || '');
   } catch (e) {
     showBanner(errBox, '模板下载失败：' + ((e && e.message) ? e.message : String(e)));
   }
@@ -5556,6 +5579,7 @@ async function runObjectImport() {
       ul.appendChild(el('li', { text: line + ((it && it.message) || '') }));
     });
     box.appendChild(ul);
+    appendErrorsCsvButton(box, e);
     openFold('objDetails');
     setFoldState('objSum', '导入失败，见逐行说明', 'error');
   } finally {

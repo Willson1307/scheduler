@@ -59,6 +59,13 @@ def import_csv(method, path, query, body, headers, context=None):
         B.require_import_level(conn, context["user_id"], effective_group)
 
         cfg = config.get_current_config()
+        # B1：分批导入时前端把「本批在原文件里的起始行号-1」传上来，
+        # 这样 400 里 errors_csv 的「原文件行号」列能直接对上 Excel 的行。
+        # 解析失败按 0 处理（不让一个可选参数把整次导入打成 400）。
+        try:
+            line_offset = int((query.get("line_offset") or ["0"])[0])
+        except ValueError:
+            line_offset = 0
         return B.run_import(
             conn,
             org_id,
@@ -67,6 +74,7 @@ def import_csv(method, path, query, body, headers, context=None):
             encoding=encoding,
             dry_run=dry_run,
             today=cfg.today,
+            line_offset=max(0, line_offset),
         )
     finally:
         conn.close()

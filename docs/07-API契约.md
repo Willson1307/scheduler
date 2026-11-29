@@ -701,7 +701,8 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 🔴 幂等（2026-11-29 起） | 批内重复行与「库中已存在完全相同日程」**一律跳过并计数**，不再 400。同一文件连导两次：第二次 `imported=0`、`skipped=N`，日程总数不变。跳过必须带 `line` 与原因（静默跳过与静默写入一样危险） |
 | dry_run 语义 | 缺省 **true**：只预检、库内 0 条新增（实现是库副本上跑完再丢）。写库必须显式 `false` |
 | 成功响应 | `200 {"ok":true,"dry_run":bool,"imported":N,"skipped":M,"truncated":bool,"total_rows":T,"errors":[],"skips":[{"line":N,"message":"..."}],"encoding":"utf-8-sig"\|"gb18030","next_hint":str\|null,"conflicts":{"count":N,"from":"YYYY-MM-DD","to":"YYYY-MM-DD","advisory"?}}` |
-| 行错误响应 | `400 {"ok":false,"dry_run":bool,"imported":0,"errors":[{"line":N,"message":"..."}],"encoding":"..."}` —— **任一行错就列全部错误行**，一条不漏；库内 0 条新增 |
+| 行错误响应 | `400 {"ok":false,"dry_run":bool,"imported":0,"errors":[{"line":N,"message":"..."}],"encoding":"...","errors_csv":"<CSV 全文>","errors_filename":"课表导入-错误行.csv"}` —— **任一行错就列全部错误行**，一条不漏；库内 0 条新增 |
+| 🔴 出错行回传（B1，2026-11-29） | `errors_csv` 列 = `原文件行号`、`错误说明`、**原表头各列**（原值不动），**只含出错行**，CRLF 换行（Excel 双击不乱行）。分批导入时前端传 `?line_offset=N`（本批第一行在原文件的起始行号−1），行号即回到原文件口径。**不落库、不进日志、不进 `import_events`** |
 | ⚠️ 冲突统计口径 | 统计区间超过 **62 天**自动截断，附 `conflicts.advisory`。学校导整学期时，`count` 是**截断过**的数，不能说成全学期 |
 | ⚠️ 前端须适配 | 400 有**两种形状**（编码错 `{"error":...}` / 行错 `{"ok":false,"errors":[...]}`），只用一种解析会丢行号 |
 | 落库路径 | `b_import_kernels.write_rows` → 领域层 `create_periodic`，与手工录入逐字段同路径（不走旁路写库） |
@@ -738,7 +739,8 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 幂等 | 同名（同父）已存在 → **跳过并计数**，不重复建、不报错。`teachers` 以 `登录名` 为键；同一人多组写多行（跳过计数 +1，但**授权补齐**） |
 | 上限 | 请求体 **1MB**（超限 **413**）；数据行 **2000**：超过时**先写前 2000 行**并返回 `truncated:true` + `next_hint`，**不是 400 拦死**（整学期 30 班 × 9 科 ≈ 1350 行已贴边）。前端按 1500 行切片推进 |
 | 成功响应 | `200 {"ok":true,"dry_run":bool,"type":"...","created":N,"skipped":M,"grants":G,"truncated":bool,"total_rows":T,"encoding":"...","errors":[],"warnings":[{line,message}],"credentials":[{login,password}],"next_hint":str|null}` |
-| 行错误响应 | `400 {"ok":false,...,"errors":[{"line":N,"message":"..."}]}` —— 任一行错就列**全部**错误行；库内 0 条新增 |
+| 行错误响应 | `400 {"ok":false,...,"errors":[{"line":N,"message":"..."}],"errors_csv":"<CSV 全文>","errors_filename":"students-错误行.csv"}` —— 任一行错就列**全部**错误行；库内 0 条新增 |
+| 🔴 出错行回传（B1，2026-11-29） | 同 §15：`errors_csv` = 「原文件行号、错误说明、原表头各列」，只含出错行，CRLF；`errors_filename` 前缀是 `type`（如 `students-错误行.csv`）。**不落库、不进日志、不进 `import_events`** |
 | 🔴 初始口令 | `teachers` 的初始口令由系统随机生成，**只在 `dry_run=false` 的响应里出现一次**，不入库明文、不写日志、不进预演结果（预演口令不会落库，给了会误导）。导入者须当场转告本人 |
 | 审计 | 每次真实写入记一条 `import_events`（谁导的 / 类型 / created / skipped / failed）。**不写 `event_log`**：那是试用采集表（`org_kind` 只认 trial/demo），混进去会污染章程第八条(六)的资格项数据。审计**只记数量**，不记姓名/班级名/登录名（R10.8） |
 | 表结构 | `objects` 新增 `resource_type`（ADD COLUMN，R7.3 允许）；`import_events` 为 CREATE TABLE。旧库靠 `b_import_common.ensure_import_tables` 的 PRAGMA 探测补列，连跑两次结果一致 |
@@ -817,3 +819,4 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-29 | **§15 两处语义变更**（卡 P0-2 / P0-3）：①行级重复（批内 + 库中已存在）由 **400 改为跳过并计数**（新增 `skipped` / `skips[]`），否则「同一份文件导第二次」必然失败；②数据行超 2000 由 **400 改为先写前 2000 行** + `truncated` / `total_rows` / `next_hint`，前端按 1500 行/批切片。响应只增字段，不改既有字段语义 | 队长（AI 辅助） |
 | 2026-11-29 | **新增 §17 学期 / 作息 / 日历**（卡 P1-1）：`GET|POST /api/terms`、`GET|POST /api/period-slots`、`GET|POST|DELETE /api/calendar/days`。要点：同名学期 409 不覆盖（领域层 `create_term` 是 INSERT OR REPLACE）；作息走 `/api/period-slots` 而非 `/api/slots`（后者已是「查空位」）；调休写 `schedule_exceptions(as_of)` 而非 `calendar_exceptions(makeup)`（后者已无效果）；同日放假与调休互斥 409。纯追加，§1–§16 未改 | 队长（AI 辅助） |
 | 2026-11-29 | **§5 按组收窄返工（v2）**（卡 P1-3 返工）：v1 的判据「冲突任一侧日程与该组有关」在年级大会场景失效（参与者是 3 个班 → 每个班都看到全校数字）。v2 改为「冲突**对象侧**落在组闭包内」，教师冲突单列保留并附 `scope_hint`，代表对象优先从闭包选。新增 §5.0 口径表 + 演示库三个典型输入的期望值（3/23、2/12、0/0）。不带 `group` 时响应键与数值均不变 | 队长（AI 辅助） |
+| 2026-11-29 | **§15 / §16 增加 `errors_csv`**（卡 B1）：400 行错误响应额外回传「出错行原样 CSV」（原文件行号 + 错误说明 + 原各列，CRLF，只含出错行），支持 `?line_offset=N` 把批内行号换算成原文件行号；前端两条导入路径都加了「下载错误行」按钮，改完存回去即可重导。成功路径不带该字段。纯追加，既有字段未改 | 队长（AI 辅助） |
