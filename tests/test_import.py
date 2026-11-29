@@ -467,25 +467,38 @@ class TestBadRows(ImportTestCase):
         self.assertEqual(status, 400)
         self.assertIn("教师", payload["errors"][0]["message"])
 
-    def test_duplicate_rows_rejected(self):
-        """重复行（映射后全同）→ 400 并给重复行号对。"""
+    def test_duplicate_rows_skipped_not_rejected(self):
+        """重复行（映射后全同）→ 跳过并计数，不再 400（P0-2 语义变更，见 docs/07 §15）。
+
+        语义变更理由：同一份文件导第二次时，若文件内部本来就有重复行，
+        400 会把整次导入拦死，而老师要的是「已经导过的别再导一遍」。
+        """
         res = self.post_json(
             _csv(GOOD_ROW, GOOD_ROW, f"高一1班,张老师,物理,周二,2,,,{MONDAY},2026-09-20,每周"),
             dry_run=False,
         )
-        status, payload = res
-        self.assertEqual(status, 400)
-        dup_errors = [e for e in payload["errors"] if "重复" in e["message"]]
-        self.assertEqual(len(dup_errors), 1)
-        self.assertEqual(dup_errors[0]["line"], 3)
-        self.assertIn("第 2 行", dup_errors[0]["message"])
+        self.assertIsInstance(res, dict, res)
+        self.assertEqual(res["imported"], 2)
+        self.assertEqual(res["skipped"], 1)
+        self.assertEqual(res["skips"][0]["line"], 3)
+        self.assertIn("第 2 行", res["skips"][0]["message"])
 
-    def test_row_limit_2000(self):
-        rows = [f"高一1班,张老师,课程{i},周一,1" for i in range(2001)]
-        res = self.post_json(_csv(*rows), dry_run=True)
-        status, payload = res
-        self.assertEqual(status, 400)
-        self.assertTrue(any("2000" in e["message"] for e in payload["errors"]))
+    def test_row_limit_truncates_instead_of_400(self):
+        """超过单次上限 → 先写前 N 行 + truncated，不是 400（P0-3 语义变更）。"""
+        from server import b_import_common as C
+
+        old = C.MAX_ROWS
+        C.MAX_ROWS = 3
+        try:
+            rows = [f"高一1班,张老师,课程{i},周一,{i + 1}" for i in range(5)]
+            res = self.post_json(_csv(*rows), dry_run=True)
+        finally:
+            C.MAX_ROWS = old
+        self.assertIsInstance(res, dict, "超上限不能是 400")
+        self.assertTrue(res["truncated"])
+        self.assertEqual(res["total_rows"], 5)
+        self.assertEqual(res["imported"], 3)
+        self.assertIn("还剩 2 行", res["next_hint"])
 
     def test_empty_csv_and_structural_400(self):
         # 空请求体
