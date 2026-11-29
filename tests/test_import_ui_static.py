@@ -120,5 +120,37 @@ class TestImportTrinity(unittest.TestCase):
         self.assertIn("## 15.", doc, "契约条目应带编号，便于对照")
 
 
+class TestImportFileGuard(unittest.TestCase):
+    """B2（2026-11-29）：.xlsx 必须在**两条导入路径**上都被拦下。
+
+    只拦一条的后果：另一条路径的用户拿到「CSV 编码既不是 UTF-8 也不是 GB18030」，
+    然后去反复改编码 —— 改十次也不会对（xlsx 是 zip 包，不是文本）。
+    """
+
+    def test_single_shared_guard(self):
+        src = _read("web/app.js")
+        self.assertEqual(
+            src.count("function rejectBadImportFile("), 1,
+            "闸门只应有一个实现（文案两处写会漂移）",
+        )
+        self.assertEqual(
+            src.count("if (rejectBadImportFile(file, errBox)) return;"), 2,
+            "课表导入与对象导入都要调用同一个闸门（少一处 = 那条路径仍会误导用户）",
+        )
+
+    def test_guard_covers_xlsx(self):
+        src = _read("web/app.js")
+        block = src[src.index("function rejectBadImportFile("):]
+        block = block[:block.index("\n}\n")]
+        self.assertIn("xlsx", block, "必须识别 .xlsx")
+        self.assertIn("另存为", block, "文案要告诉用户怎么做")
+
+    def test_server_side_magic_bytes_still_guarded(self):
+        """前端拦不住 curl 直传：服务端魔数拦截是第二道保险。"""
+        src = _read("src/server/b_import_common.py")
+        self.assertIn(r"PK\x03\x04", src, "服务端必须按 zip 魔数识别 .xlsx")
+        self.assertIn("另存为", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

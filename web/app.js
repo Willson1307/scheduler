@@ -3678,6 +3678,30 @@ function renderImportResult(body, dryRun) {
   }
 }
 
+/**
+ * 导入前的「文件类型 + 体积」闸门（课表导入与对象导入共用一处）。
+ *
+ * 🔴 为什么必须拦 .xlsx：它是 zip 包（魔数 PK\x03\x04），服务端按编码去解只会得到
+ *    「CSV 编码既不是 UTF-8 也不是 GB18030」。用户看到这句话会去反复改编码，
+ *    改十次也不会对。后缀拦一次，省一整轮排查；服务端那道魔数拦截是第二道保险
+ *    （有人 curl 直接打接口时仍会得到正确文案）。
+ *
+ * 返回 true 表示已拦下（调用方直接 return）。
+ */
+function rejectBadImportFile(file, errBox) {
+  const lower = (file.name || '').toLowerCase();
+  if (/\.(xlsx|xlsm|xls)$/.test(lower)) {
+    showBanner(errBox, '这是 Excel 工作簿，不是 CSV：请在 Excel 里「另存为 → CSV UTF-8」后再导入。');
+    return true;
+  }
+  // 与服务端 MAX_BODY_BYTES 同口径（1MB）：前端先拦一次，省一次注定失败的上传
+  if (file.size > 1024 * 1024) {
+    showBanner(errBox, '文件 ' + Math.ceil(file.size / 1024) + 'KB 超过 1MB 上限，请拆分后分批导入。');
+    return true;
+  }
+  return false;
+}
+
 async function runImport() {
   const btn = $('impBtn');
   const errBox = $('impErr');
@@ -3693,11 +3717,8 @@ async function runImport() {
     showBanner(errBox, '请先选择一个 CSV 文件。');
     return;
   }
-  // 与服务端 MAX_BODY_BYTES 同口径（1MB）：前端先拦一次，省一次注定失败的上传
-  if (file.size > 1024 * 1024) {
-    showBanner(errBox, '文件 ' + Math.ceil(file.size / 1024) + 'KB 超过 1MB 上限，请拆分后分批导入。');
-    return;
-  }
+  // 类型 + 体积统一闸门（.xlsx 若放行，服务端只会回「编码不对」—— 见函数注释）
+  if (rejectBadImportFile(file, errBox)) return;
   const dryRun = !($('impCommit') && $('impCommit').checked);
 
   btn.disabled = true;
@@ -5489,16 +5510,8 @@ async function runObjectImport() {
     showBanner(errBox, '请先选择一个 CSV 文件。');
     return;
   }
-  // .xlsx 是压缩包，服务端解不出编码只会回「编码不对」——在这里先拦住，说人话
-  const lower = (file.name || '').toLowerCase();
-  if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
-    showBanner(errBox, '这是 Excel 工作簿，不是 CSV：请在 Excel 里「另存为 → CSV UTF-8」后再导入。');
-    return;
-  }
-  if (file.size > 1024 * 1024) {
-    showBanner(errBox, '文件 ' + Math.ceil(file.size / 1024) + 'KB 超过 1MB 上限，请拆分后分批导入。');
-    return;
-  }
+  // 类型 + 体积统一闸门（与课表导入同一函数：文案只有一处，不会漂移）
+  if (rejectBadImportFile(file, errBox)) return;
   const dryRun = !($('objCommit') && $('objCommit').checked);
 
   btn.disabled = true;
