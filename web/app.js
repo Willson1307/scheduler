@@ -69,7 +69,7 @@ const AUTH_KEY = 'sk_auth_v1';
  *     存了就等于把口令明文写到共用电脑的 localStorage（AGENTS §8 红线）。 */
 const LAST_LOGIN_KEY = 'sk_last_login';
 const AUTH_SLIDE_MS = 12 * 60 * 60 * 1000;   // 单次有效期（每次成功取数后续期）
-const AUTH_ABS_MS = 24 * 60 * 60 * 1000;     // 登录后的绝对上限
+const AUTH_ABS_MS = 7 * 24 * 60 * 60 * 1000;  // 登录后的绝对上限（= 服务端令牌 TTL 7 天，C3）
 
 /** localStorage 句柄。🔴 隐私模式 / 沙箱 iframe 下**取属性本身**就可能抛 → 一律 try。 */
 function _ls() {
@@ -93,7 +93,9 @@ function authValid(r, now) {
   if (typeof r.exp !== 'number' || !isFinite(r.exp)) return false;
   if (r.loginAt <= 0 || r.loginAt > now + 60000) return false;   // 时钟回拨 / 伪造未来时间
   if (r.exp <= r.loginAt) return false;                          // exp 必须晚于 loginAt
-  if (r.exp > r.loginAt + AUTH_ABS_MS) return false;             // 伪造远期 exp 也要被 24h 挡住
+  if (r.exp > r.loginAt + AUTH_ABS_MS) return false;             // 伪造远期 exp 也要被上限挡住
+  // C3：服务端给的 expires_at 是硬边界（7 天），本地不能比它活得久
+  if (typeof r.serverExp === 'number' && isFinite(r.serverExp) && now >= r.serverExp) return false;
   return r.exp > now;
 }
 
@@ -139,19 +141,27 @@ function saveAuth(opts) {
   if (o.keepExpiry) {
     const prev = readAuth();
     if (!prev || prev.token !== state.token) return false;
-    return _writeAuth({
+    const rec = {
       v: 1, token: prev.token, user: prev.user,
       groupId: state.groupId || '', loginAt: prev.loginAt, exp: prev.exp,
-    });
+    };
+    if (typeof prev.serverExp === 'number') rec.serverExp = prev.serverExp;
+    return _writeAuth(rec);
   }
   const now = Date.now();
   state.authDeadline = now + AUTH_ABS_MS;
   state.authTouchedAt = now;
   scheduleAuthDeadline();
-  return _writeAuth({
+  const rec = {
     v: 1, token: state.token, user: state.user,
     groupId: state.groupId || '', loginAt: now, exp: now + AUTH_SLIDE_MS,
-  });
+  };
+  // C3：把服务端有效期也存下来（秒 → 毫秒）；没有就退化为本地上限
+  if (typeof state.serverExpSec === 'number' && state.serverExpSec > 0) {
+    rec.serverExp = state.serverExpSec * 1000;
+    rec.exp = Math.min(rec.exp, rec.serverExp);
+  }
+  return _writeAuth(rec);
 }
 
 /** 清本机记录（⛔ 服务端令牌不会因此失效——无吊销接口，文案不得写成「安全退出」）。 */
@@ -173,7 +183,10 @@ function touchAuth() {
   if (state.authTouchedAt && now - state.authTouchedAt < 60000) return false;
   const prev = readAuth();
   if (!prev || prev.token !== state.token) return false;
-  const exp = Math.min(now + AUTH_SLIDE_MS, prev.loginAt + AUTH_ABS_MS);
+  let exp = Math.min(now + AUTH_SLIDE_MS, prev.loginAt + AUTH_ABS_MS);
+  if (typeof prev.serverExp === 'number' && isFinite(prev.serverExp)) {
+    exp = Math.min(exp, prev.serverExp);   // C3：服务端 7 天是硬边界
+  }
   if (exp <= now) {
     endSession({ clearStorage: true, msg: '登录已超过 24 小时，请重新登录。' });
     return false;
@@ -599,6 +612,18 @@ function paintRestoring() {
  */
 function endSession(opts) {
   const o = opts || {};
+  // C3：退出登录要让服务端令牌失效（无状态令牌只删本地 = 令牌仍可用 7 天）。
+  // fire-and-forget：断网/401 时不能把用户卡在页面上，本地照样清。
+  if (state.token) {
+    try {
+      fetch(new URL('/api/logout', window.location.origin).toString(), {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json', Accept: 'application/json' }),
+        body: '{}',
+        keepalive: true,   // 页面正在关闭时也要发出去
+      }).catch(function () { /* 忽略：本地清理不依赖它 */ });
+    } catch (e) { /* 忽略 */ }
+  }
   // 先清内容再改状态：避免任何一帧出现「未登录 + 旧课表」
   clearPrivateView();
   if (o.clearStorage) clearAuth();
@@ -1902,6 +1927,7 @@ async function doLogin() {
       showBanner($('loginErr'), '登录失败：没拿到登录凭证，请重试。');
       return;
     }
+    if (typeof body.expires_at === 'number') state.serverExpSec = body.expires_at;
     const gid = str(body, 'default_group_id', '');
     if (gid) state.groupId = gid;   // 默认组＝该用户所在的最高组（契约 §1，队长 10-01 定）
     $('loginPwd').value = '';

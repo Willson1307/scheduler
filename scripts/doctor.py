@@ -126,6 +126,8 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     # 改密（卡 C1）：未改密账号唯一允许调用的写接口；整个 api_password.py
     # 没合进 main 时 routes.scan() 查不出缺失（同事故二教训）。
     ("POST", "/api/password"),
+    # 退出登录 / 令牌吊销（卡 C3）
+    ("POST", "/api/logout"),
 })
 
 CHECKS: list[tuple[str, bool, str]] = []  # (名称, 是否通过, 说明)

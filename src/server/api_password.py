@@ -36,7 +36,11 @@ def change_password(method, path, query, body, headers, context=None):
             conn, context["user_id"], data.get("old"), data.get("new")
         )
         token = auth.issue_token(
-            context["user_id"], who["login"], who["role"], who["object_id"]
+            context["user_id"],
+            who["login"],
+            who["role"],
+            who["object_id"],
+            token_version=who["token_version"],
         )
         return {"ok": True, "token": token, "must_change_password": False}
     finally:

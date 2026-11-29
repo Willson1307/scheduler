@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS users (
     role          TEXT NOT NULL CHECK (role IN ('admin', 'teacher', 'terminal', 'student')),
     status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
     must_change_password INTEGER NOT NULL DEFAULT 0,  -- 1=初始/重置口令，必须先改密才能写
+    token_version INTEGER NOT NULL DEFAULT 0,         -- 自增即令该账号已签发的令牌全部失效
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);

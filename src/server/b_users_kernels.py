@@ -84,12 +84,23 @@ def change_password(
     if message:
         raise ApiError(400, message)
 
+    # token_version+1：改密即令该账号**所有旧令牌**失效（C3 的吊销口径）。
+    # 接口层要拿新版本号去签新令牌，否则新令牌自己也会被判定为过期版本。
     conn.execute(
-        "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
+        "UPDATE users SET password_hash = ?, must_change_password = 0,"
+        " token_version = token_version + 1 WHERE id = ?",
         (hash_password(new_password), user_id),
     )
     conn.commit()
-    return {"login": row["login"], "role": row["role"], "object_id": row["object_id"]}
+    ver = conn.execute(
+        "SELECT token_version FROM users WHERE id = ?", (user_id,)
+    ).fetchone()[0]
+    return {
+        "login": row["login"],
+        "role": row["role"],
+        "object_id": row["object_id"],
+        "token_version": int(ver or 0),
+    }
 
 
 def temp_password() -> str:
@@ -109,3 +120,17 @@ def mark_must_change(conn: sqlite3.Connection, user_id: str, flag: int = 1) -> N
     """打/清「必须改密」标记（管理员重置、导入建号时用）。"""
     conn.execute("UPDATE users SET must_change_password = ? WHERE id = ?", (1 if flag else 0, user_id))
     conn.commit()
+
+
+def bump_token_version(conn: sqlite3.Connection, user_id: str) -> int:
+    """令该账号已签发的令牌全部失效（退出登录 / 重置口令 / 停用账号都调它）。
+
+    ⚠️ 本地单进程、无会话表，只能做到「全端下线」：做不到「只踢这一台设备」。
+       这一点写进 docs/07 §19.3，避免日后被当成缺陷。
+    """
+    conn.execute(
+        "UPDATE users SET token_version = token_version + 1 WHERE id = ?", (user_id,)
+    )
+    conn.commit()
+    row = conn.execute("SELECT token_version FROM users WHERE id = ?", (user_id,)).fetchone()
+    return int(row[0] or 0) if row else 0

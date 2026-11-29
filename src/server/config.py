@@ -127,7 +127,7 @@ from scheduler.seeds import seed_demo  # noqa: E402
 #: 2026-11-28（卡 import-ui）：后端 /api/import/csv 早已可用，但页面上没有入口
 #:    ——「学校用不起来」的真因是这一条。新增「批量导入」区块（默认只预检），
 #:    改了 app.js 与 index.html，三处 ?v= 一起到 **20261222**。
-ASSET_VERSION = "20261230"
+ASSET_VERSION = "20261231"
 
 #: 产品版本（**给人看**：关于弹层 / 材料 / 答辩口径）。
 #:
@@ -305,6 +305,11 @@ def ensure_user_columns(conn: sqlite3.Connection) -> int:
     if "must_change_password" not in cols:
         conn.execute(
             "ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0"
+        )
+        added += 1
+    if "token_version" not in cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
         )
         added += 1
     if added:

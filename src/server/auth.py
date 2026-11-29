@@ -81,19 +81,35 @@ def _load_or_create_secret() -> bytes:
 
 _SECRET = _load_or_create_secret()
 
+#: 令牌有效期（秒）。2026-11-29 暂定 7 天（队长裁定，待与队友复核）。
+#: 无 `exp` 的旧令牌按 `iat + 7d` 折算 —— 否则持久化 _SECRET 会让历史令牌永生。
+TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
 
-def issue_token(user_id: str, login: str, role: str, object_id: str) -> str:
+
+def issue_token(
+    user_id: str,
+    login: str,
+    role: str,
+    object_id: str,
+    ttl_seconds: int | None = None,
+    token_version: int | None = None,
+) -> str:
     """签发无状态令牌。返回 payload.sig 串。
 
-    payload 含 user_id / login / role / object_id / iat（签发时间戳）。
+    payload 含 user_id / login / role / object_id / iat / exp / ver。
     🔴 不含 password_hash（令牌里绝不带敏感字段）。
+    `ttl_seconds` 缺省 = TOKEN_TTL_SECONDS（7 天）；测试可用负数造过期令牌。
+    `token_version` 是签发时账号的版本号快照，吊销靠它比对（见 resolve_context）。
     """
+    now = int(time.time())
     payload = {
         "user_id": user_id,
         "login": login,
         "role": role,
         "object_id": object_id,
-        "iat": int(time.time()),
+        "iat": now,
+        "exp": now + (TOKEN_TTL_SECONDS if ttl_seconds is None else int(ttl_seconds)),
+        "ver": int(token_version or 0),
     }
     pb = base64.urlsafe_b64encode(
         json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -121,6 +137,14 @@ def verify_token(token: str) -> dict | None:
         return None
     if not isinstance(payload, dict) or "user_id" not in payload:
         return None
+    # 过期判定：有 exp 用 exp；没有 exp 的旧令牌按 iat + TTL 折算（防"历史令牌永生"）
+    now = int(time.time())
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)):
+        iat = payload.get("iat")
+        exp = (int(iat) + TOKEN_TTL_SECONDS) if isinstance(iat, (int, float)) else 0
+    if exp <= now:
+        return None
     return payload
 
 
@@ -132,7 +156,7 @@ def _user_flags(user_id: str) -> dict:
     （测试里直接签发的老令牌、临时库连不上），
     不因为「查不到」把所有人踢下线 —— 那比原缺陷更大的可用性事故。
     """
-    empty = {"disabled": False, "must_change_password": False}
+    empty = {"disabled": False, "must_change_password": False, "token_version": 0}
     if not user_id:
         return empty
     try:
@@ -143,13 +167,16 @@ def _user_flags(user_id: str) -> dict:
         return empty
     try:
         row = conn.execute(
-            "SELECT status, must_change_password FROM users WHERE id = ?", (user_id,)
+            "SELECT status, must_change_password, token_version FROM users WHERE id = ?",
+            (user_id,),
         ).fetchone()
     except Exception:
         # 旧库还没补列（ALTER 未跑）时不能让所有人 500：退回只判 status
         try:
             row = conn.execute(
-                "SELECT status, 0 AS must_change_password FROM users WHERE id = ?", (user_id,)
+                "SELECT status, 0 AS must_change_password, 0 AS token_version"
+                " FROM users WHERE id = ?",
+                (user_id,),
             ).fetchone()
         except Exception:
             return empty
@@ -160,6 +187,7 @@ def _user_flags(user_id: str) -> dict:
     return {
         "disabled": row[0] == "disabled",
         "must_change_password": bool(row[1]),
+        "token_version": int(row[2] or 0),
     }
 
 
@@ -211,6 +239,11 @@ def resolve_context(headers: dict) -> dict | None:
     flags = _user_flags(payload.get("user_id"))
     # 🔴 令牌有效不等于账号有效：停用后旧令牌必须立刻失效
     if flags["disabled"]:
+        return None
+    # 🔴 吊销：令牌里的 ver 必须等于账号当前 token_version。
+    #    改密 / 管理员重置 / 退出登录 / 停用都会 +1，旧令牌随即失效。
+    #    旧令牌没有 ver 字段 → 视为 0（升级前的令牌在首次 +1 后自动失效）。
+    if int(payload.get("ver") or 0) != flags["token_version"]:
         return None
     payload["must_change_password"] = flags["must_change_password"]
     return payload
