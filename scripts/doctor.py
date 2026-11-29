@@ -87,6 +87,12 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     # 一直没登记 —— 逐路由检查靠 routes.scan() 是能看见它的，白名单缺的后果是
     # 「整个 api_import.py 没合进 main」时 doctor 不会红（事故二那类）。
     ("POST", "/api/import/csv"),
+    # 对象与名单导入（卡 P0-1）+ 模板下载（卡 P0-4，2026-11-29）：一条路由用
+    # query 区分 classes/teachers/students/resources（R6.2 不做路径参数），
+    # 所以白名单只有这两条，但**必须登记**——整个 api_import_objects.py
+    # 没合进 main 时，routes.scan() 遍历现存表永远查不出缺失（事故二那类）。
+    ("POST", "/api/import/objects"),
+    ("GET", "/api/import/template"),
 })
 
 CHECKS: list[tuple[str, bool, str]] = []  # (名称, 是否通过, 说明)
