@@ -964,10 +964,17 @@ def scan(
     date_to: date,
     *,
     cfg: SlotConfig | None = None,
+    expand_groups: bool = True,
 ) -> ConflictReport:
-    """一次性完成：展开占用 → 检测冲突 → 出报告（P0-3 起含静默跳过信号）。"""
+    """一次性完成：展开占用 → 检测冲突 → 出报告（P0-3 起含静默跳过信号）。
+
+    `expand_groups=False` 只做组级（不展开到每个学生）：全校规模下一学期扫描
+    会快得多，代价是「同一学生的两门课」这类冲突查不出来。默认 True，不动既有行为。
+    """
     issues: list[ExpansionIssue] = []
-    entries = build_occupancy(conn, org_id, date_from, date_to, cfg=cfg, issues=issues)
+    entries = build_occupancy(
+        conn, org_id, date_from, date_to, cfg=cfg, issues=issues, expand_groups=expand_groups
+    )
     return ConflictReport(date_from, date_to, find_conflicts(entries), issues)
 
 
