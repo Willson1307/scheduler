@@ -63,7 +63,8 @@ def import_objects(method, path, query, body, headers, context=None):
         return O.run_import_objects(
             conn,
             org_id,
-            context.get("user_id"),
+            # 审计里的 actor 记 objects.id（与 /api/import/csv 的 created_by 同口径）
+            context.get("object_id"),
             object_type,
             csv_text,
             encoding,
