@@ -103,6 +103,23 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/calendar/days"),
     ("POST", "/api/calendar/days"),
     ("DELETE", "/api/calendar/days"),
+    # ---- 2026-11-29 补齐历史欠账（卡 chore/doctor-routes）----
+    # 这 11 条早就合进 main 了，但白名单一直没登记。后果不是「页面坏」，
+    # 而是**医生失真**：整个 api_*.py 没合进 main 时，routes.scan() 遍历现存表
+    # 永远查不出缺失，doctor 照样 15/15 全绿（事故二那类）。
+    # 现在 EXPECTED_ROUTES 与实扫结果严格一致，并加了会红的断言
+    # （tests/test_doctor_routes.py：白名单必须是实扫的子集、且不得有幽灵条目）。
+    ("GET", "/api/announcements"),
+    ("POST", "/api/announcements"),
+    ("DELETE", "/api/announcements"),
+    ("POST", "/api/chat"),
+    ("POST", "/api/nl"),
+    ("POST", "/api/schedules"),
+    ("GET", "/api/schedules/detail"),
+    ("POST", "/api/resolve/commit"),
+    ("POST", "/api/resolve/explain"),
+    ("POST", "/api/resolve/revert"),
+    ("GET", "/api/resolve/snapshots"),
 })
 
 CHECKS: list[tuple[str, bool, str]] = []  # (名称, 是否通过, 说明)
