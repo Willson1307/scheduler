@@ -5841,3 +5841,124 @@ function bindTermConfig() {
 }
 
 document.addEventListener('DOMContentLoaded', bindTermConfig);
+
+/* =============================================================================
+ * 15. 课表导出与打印（2026-11-29 卡 B3）
+ * -----------------------------------------------------------------------------
+ * 🔴 为什么不在前端用 grid/titles 拼：那是**对象维度**的格子，没有班级名、
+ *    没有教师、没有教室，而且 titles 组装时把 schedule_id 去重丢掉了 ——
+ *    同名两门课会被合并成一条。导出必须由后端按源表聚合（见 b_export_kernels）。
+ *
+ * 🔴 行粒度：一行 = 一个 (日期, 节次, 班级)。学校要「按班打印 / 按班筛选」，
+ *    一行塞三个班在 Excel 里既不能排序也不能透视。
+ * ========================================================================== */
+
+/** 当前查看对象是班级时才按班导出；选了教师/学生就整组导出（服务端也会校验 kind）。 */
+function exportObjectId() {
+  const sel = $('objSel');
+  const oid = (sel && sel.value) || '';
+  if (!oid) return '';
+  const objs = arr(state, 'objects');
+  for (let i = 0; i < objs.length; i++) {
+    if (objs[i] && objs[i].id === oid) return objs[i].kind === 'group' ? oid : '';
+  }
+  return '';
+}
+
+async function exportSchedules() {
+  const errBox = $('weekErr');
+  showBanner(errBox, null);
+  const params = withGroup({ format: 'csv' });
+  const oid = exportObjectId();
+  if (oid) params.object_id = oid;
+  try {
+    const body = await apiGet('/api/export/schedules', params);
+    downloadCsv((body && body.filename) || '课表.csv', (body && body.content) || '');
+    setStatus('ok', '已导出 ' + ((body && body.count) || 0) + ' 行（Excel 可直接打开）');
+  } catch (e) {
+    showBanner(errBox, '导出失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+/** 把打印数据渲染进 #printRoot（一页一班；只用 el/textContent，不用 innerHTML）。 */
+function renderPrintRoot(body) {
+  const root = $('printRoot');
+  if (!root) return;
+  clear(root);
+  const days = arr(body, 'days');
+  const periods = arr(body, 'periods');
+  const classes = arr(body, 'classes');
+  const week = (body && body.week) || {};
+
+  classes.forEach(function (cls) {
+    const page = el('div', { cls: 'print-class' });
+    page.appendChild(el('h2', { text: (cls.name || '') + ' · 周课表' }));
+    page.appendChild(el('p', {
+      cls: 'print-meta',
+      text: (week.from || '') + ' ~ ' + (week.to || '') + '（共 ' + arr(cls, 'rows').length + ' 节）',
+    }));
+
+    // 索引：日期|节次 → 该格的文字（可能多条：同班同一节被两门课占用时都打出来）
+    const cell = {};
+    arr(cls, 'rows').forEach(function (r) {
+      const key = r.date + '|' + r.idx;
+      const line = r.title + (r.teacher ? '（' + r.teacher + '）' : '') +
+                   (r.room ? ' ' + r.room : '');
+      if (!cell[key]) cell[key] = [];
+      cell[key].push(line);
+    });
+
+    const table = el('table');
+    const head = el('tr');
+    head.appendChild(el('th', { text: '节次' }));
+    days.forEach(function (d) {
+      head.appendChild(el('th', { text: (d.weekday || '') + ' ' + (d.date || '').slice(5) }));
+    });
+    table.appendChild(head);
+
+    periods.forEach(function (p) {
+      const tr = el('tr');
+      const label = '第 ' + p.idx + ' 节' + (p.start ? '\n' + p.start + '-' + p.end : '');
+      tr.appendChild(el('td', { text: label }));
+      days.forEach(function (d) {
+        const lines = cell[d.date + '|' + p.idx] || [];
+        tr.appendChild(el('td', { text: lines.join('\n') }));
+      });
+      table.appendChild(tr);
+    });
+    page.appendChild(table);
+    root.appendChild(page);
+  });
+}
+
+async function printSchedules() {
+  const errBox = $('weekErr');
+  showBanner(errBox, null);
+  if (USE_MOCK) {
+    showBanner(errBox, '离线演示（mock）不支持打印：请连真实服务。');
+    return;
+  }
+  const params = withGroup({ format: 'print' });
+  const oid = exportObjectId();
+  if (oid) params.object_id = oid;
+  try {
+    const body = await apiGet('/api/export/schedules', params);
+    if (!arr(body, 'classes').length) {
+      showBanner(errBox, '这周没有可打印的课。');
+      return;
+    }
+    renderPrintRoot(body);
+    window.print();   // 打印样式只留 #printRoot；取消打印也不会影响页面
+  } catch (e) {
+    showBanner(errBox, '打印准备失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+function bindExportPrint() {
+  const ex = $('exportBtn');
+  if (ex) ex.addEventListener('click', exportSchedules);
+  const pr = $('printBtn');
+  if (pr) pr.addEventListener('click', printSchedules);
+}
+
+document.addEventListener('DOMContentLoaded', bindExportPrint);

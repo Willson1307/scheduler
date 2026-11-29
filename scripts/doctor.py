@@ -120,6 +120,9 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/resolve/explain"),
     ("POST", "/api/resolve/revert"),
     ("GET", "/api/resolve/snapshots"),
+    # 课表导出（卡 B3，2026-11-29）：读接口，但整个 api_export.py 没合进 main 时
+    # routes.scan() 照样看得见其它路由、doctor 不会红，所以必须显式登记。
+    ("GET", "/api/export/schedules"),
 })
 
 CHECKS: list[tuple[str, bool, str]] = []  # (名称, 是否通过, 说明)

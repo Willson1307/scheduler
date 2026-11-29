@@ -804,6 +804,28 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 
 ---
 
+---
+
+## 18. GET /api/export/schedules（2026-11-29，卡 B3）
+
+> 全仓此前没有任何导出接口。学校拿到系统后第一件事是「打印出来贴墙上 / 发给年级」，
+> 没有导出等于交付缺一条腿。
+
+| 项 | 内容 |
+|---|---|
+| 路由 | `GET /api/export/schedules?group=<gid>&week=YYYY-MM-DD&object_id=<gid>&format=csv\|print` |
+| `week` | 任意一天（服务端归到该周周一）；缺省 = 当前窗口周一；格式错 → **400** |
+| `object_id` | 可选，必须是**班级**（`kind='group'`）；不属于本组织 → **404**（不泄露别处存在）；非 group → **400** |
+| `format` | `csv`（缺省）/ `print`；其它 → **400** |
+| 权限 | 读也走组授权：`view` 档即可导出自己可见的组；跨组织 / 未授权组 → **403**（不是空表） |
+| CSV 列 | `日期,星期,节次,班级,课程,教师,教室`（顺序固定）；`encoding:"utf-8-sig"`，前端 Blob 补 BOM |
+| 🔴 行粒度 | **一行 = 一个 (日期, 节次, 班级)**。理由：学校要「按班打印 / 按班筛选」，一行塞「1班/2班/3班」在 Excel 里既不能排序也不能透视 |
+| 导出判据 | ① 每个班导出的行数 = 该班本周课时数；② 年级大会（参与者 = 3 个班）在 3 个班的文件里**各出现 1 行**，`班级` 列只有一个班名；③ 教师 / 教室列在演示库上非空率 100% |
+| ⚠️ 为什么不是「与页面一致」 | 页面是**对象维度**的格子（一个格子里可以有多条），导出是**班级维度**的清单。两者结构天然不同，拿页面的行数当导出判据是错的 |
+| 聚合口径 | `build_occupancy(expand_groups=False)` + `schedules` + `schedule_participants` + `schedule_resources` + `decode_mask`。⛔ 不用 `/api/schedules` 的 `grid/titles`：那里没有班级/教师/教室，且 `titles` 去重时丢了 `schedule_id`（同名两门课会被合并） |
+| `format=print` | `200 {ok, week:{from,to}, days[], periods[], classes[{id,name,rows[]}], count}`；前端据此渲染 A4 一页一班，`@media print` 只留 `#printRoot`，**零外链**（不引字体/图片/@import，断网可打） |
+| 为什么 CSV 用 JSON 回 content | `http_api` 只有 `_send_json` 一条出口（R5.3），不为下载改分发层（同 §16 模板） |
+
 ## 变更记录
 
 | 日期 | 变更 | 谁改的 |
@@ -820,3 +842,4 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-29 | **新增 §17 学期 / 作息 / 日历**（卡 P1-1）：`GET|POST /api/terms`、`GET|POST /api/period-slots`、`GET|POST|DELETE /api/calendar/days`。要点：同名学期 409 不覆盖（领域层 `create_term` 是 INSERT OR REPLACE）；作息走 `/api/period-slots` 而非 `/api/slots`（后者已是「查空位」）；调休写 `schedule_exceptions(as_of)` 而非 `calendar_exceptions(makeup)`（后者已无效果）；同日放假与调休互斥 409。纯追加，§1–§16 未改 | 队长（AI 辅助） |
 | 2026-11-29 | **§5 按组收窄返工（v2）**（卡 P1-3 返工）：v1 的判据「冲突任一侧日程与该组有关」在年级大会场景失效（参与者是 3 个班 → 每个班都看到全校数字）。v2 改为「冲突**对象侧**落在组闭包内」，教师冲突单列保留并附 `scope_hint`，代表对象优先从闭包选。新增 §5.0 口径表 + 演示库三个典型输入的期望值（3/23、2/12、0/0）。不带 `group` 时响应键与数值均不变 | 队长（AI 辅助） |
 | 2026-11-29 | **§15 / §16 增加 `errors_csv`**（卡 B1）：400 行错误响应额外回传「出错行原样 CSV」（原文件行号 + 错误说明 + 原各列，CRLF，只含出错行），支持 `?line_offset=N` 把批内行号换算成原文件行号；前端两条导入路径都加了「下载错误行」按钮，改完存回去即可重导。成功路径不带该字段。纯追加，既有字段未改 | 队长（AI 辅助） |
+| 2026-11-29 | **新增 §18 课表导出与打印**（卡 B3）：`GET /api/export/schedules`（format=csv\|print），一行 = (日期, 节次, 班级)，年级大会在每个班各一行；聚合走 `build_occupancy(expand_groups=False)` + 源表，不用 grid/titles；打印视图 A4 一页一班、零外链。纯追加 | 队长（AI 辅助） |
