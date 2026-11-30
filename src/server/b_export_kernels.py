@@ -23,6 +23,7 @@ from datetime import date, timedelta
 
 from .http_api import ApiError
 
+from scheduler.object_graph import descendants
 from scheduler.occupancy import build_occupancy
 from scheduler.slots import decode_mask, load_slot_config
 
@@ -89,27 +90,44 @@ def collect_rows(
     all_ids: set[str] = set()
     for b in grouped.values():
         all_ids |= b["targets"] | b["teachers"] | b["rooms"]
+    # 按班导出时班级列写的是被请求的班，它可能本身不作为参与者出现
+    # （全班都走班时只有分组在 targets 里）→ 名字必须先收进来，否则列里是 obj_xxx。
+    if class_id is not None:
+        all_ids.add(class_id)
     names = _names(conn, all_ids)
+
+    # 走班/分层：一个班下面再有「分组」（A班 → A-1/A-2），走班课的参与者是分组。
+    # 🔴 按班导出必须收**全部下级（含分组）**，否则走班课会整条漏在班表外 ——
+    #    老师的印象是「导出的表少了两节课」，而不是「导出有 bug」。
+    #    判定只做一次闭包，不在循环里查库（导出是同步请求，N 次查询会拖慢）。
+    scope: set[str] | None = None
+    if class_id is not None:
+        scope = set(descendants(conn, class_id, kind="group")) | {class_id}
 
     rows: list[dict] = []
     for (schedule_id, day), bucket in grouped.items():
         targets = sorted(bucket["targets"])
-        if class_id is not None:
-            targets = [t for t in targets if t == class_id]
+        if scope is not None:
+            targets = [t for t in targets if t in scope]
         if not targets:
             continue
         teacher = "、".join(sorted(names.get(t, t) for t in bucket["teachers"]))
         room = "、".join(sorted(names.get(r, r) for r in bucket["rooms"]))
         title = titles.get(schedule_id, "")
         for target in targets:
+            # 按班导出时，班级列统一写**被请求的那个班**：一份班表里出现「A-1组」
+            # 会让 Excel 既不能按班排序也不能透视（与 B3「一行一个班」同一条理由）。
+            # 组织口径（class_id=None）保持「参与者自己的名字」——那种情况下没人
+            # 指定过哪一层是「班」，替用户猜反而会把分组静默并进某个班。
+            shown_id = class_id if class_id is not None else target
             for _dow, idx in decode_mask(bucket["mask"]):
                 rows.append(
                     {
                         "date": day.isoformat(),
                         "weekday": _WEEKDAY_CN[day.weekday()],
                         "idx": idx,
-                        "class_id": target,
-                        "class_name": names.get(target, target),
+                        "class_id": shown_id,
+                        "class_name": names.get(shown_id, shown_id),
                         "title": title,
                         "teacher": teacher,
                         "room": room,
