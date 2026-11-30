@@ -1393,6 +1393,11 @@ function renderConflictItem(item, idx) {
   const top = el('div', { cls: 'it-top' });
   const left = el('div');
   left.appendChild(el('span', { cls: 'it-when', text: '冲突组 ' + (idx + 1) }));
+  // B：对象不可用（请假/维修）导致的冲突要写明原因，不能只是「多了一条红的」
+  const reason = str(item, 'reason', '');
+  if (reason === 'unavailable') {
+    left.appendChild(el('span', { cls: 'kind', text: ' 对象不可用' }));
+  }
   const when = conflictWhenText(item);
   if (when) left.appendChild(el('span', { text: '· ' + when }));
   top.appendChild(left);
@@ -1402,9 +1407,13 @@ function renderConflictItem(item, idx) {
   // 两个动作收进一组、统一右对齐：原来「提议改期 | 一键消解」和左侧文字三分天下，
   // 中间那个按钮看着像悬空。
   const acts = el('div', { cls: 'it-acts' });
-  const proposeBtn = el('button', { text: '提议改期', attrs: { type: 'button' } });
-  proposeBtn.addEventListener('click', function () { openProposeModal(conflictTargets(item)); });
-  acts.appendChild(proposeBtn);
+  // 不可用冲突只有一条真实日程（b.schedule_id 为空）→ 不给「提议改期」：
+  // 那不是「两条日程撞了、改其中一条」，而是「这个人这天不在」，改期解决不了。
+  if (str(item, 'reason', '') !== 'unavailable') {
+    const proposeBtn = el('button', { text: '提议改期', attrs: { type: 'button' } });
+    proposeBtn.addEventListener('click', function () { openProposeModal(conflictTargets(item)); });
+    acts.appendChild(proposeBtn);
+  }
 
   // rrr4vM：第二个入口——冲突条目也能直接唤起「临时微调」面板。
   // 为什么必须要有它：周视图格子的入口只能覆盖「当前查看对象」的占用格，
@@ -6305,3 +6314,146 @@ async function openAuditTrail(requestId) {
     }));
   }
 }
+
+/* =============================================================================
+ * 19. 对象不可用（2026-11-30 卡 B）：教师请假 / 教室维修
+ * -----------------------------------------------------------------------------
+ * 🔴 节次用「第几节到第几节」提交（periods 数组），**前端不拼掩码** ——
+ *    AGENTS §8 明令前端不做位运算；两处位序一旦漂移，界面显示第 3 节、
+ *    库里存成第 4 节，而且不报错。
+ * 🔴 撤销不可用后冲突必须回到原值：列表里的「撤销」直接 DELETE，不做本地删除，
+ *    以服务端为准（否则界面清零、冲突还在）。
+ * ========================================================================== */
+
+let unvLoaded = false;
+
+function unvRangePeriods() {
+  const a = parseInt(($('unvP1') && $('unvP1').value) || '1', 10);
+  const b = parseInt(($('unvP2') && $('unvP2').value) || '1', 10);
+  const lo = Math.min(a, b);
+  const hi = Math.max(a, b);
+  const out = [];
+  for (let p = lo; p <= hi; p++) out.push(p);
+  return out;
+}
+
+function renderUnavail(body) {
+  const box = $('unvList');
+  if (!box) return;
+  clear(box);
+  const items = arr(body, 'items');
+  if (!items.length) {
+    box.appendChild(el('div', { cls: 'empty', text: '还没有不可用记录。' }));
+    return;
+  }
+  const table = el('table', { cls: 'grid' });
+  const head = el('tr');
+  ['对象', '日期', '节次', '原因', '操作'].forEach(function (t) {
+    head.appendChild(el('th', { text: t }));
+  });
+  table.appendChild(head);
+  items.forEach(function (it) {
+    const tr = el('tr');
+    tr.appendChild(el('td', { text: str(it, 'object_name', str(it, 'object_id', '')) }));
+    const from = str(it, 'date_from', '');
+    const to = str(it, 'date_to', '');
+    tr.appendChild(el('td', { text: from === to ? from : (from + ' ~ ' + to) }));
+    const ps = arr(it, 'periods');
+    tr.appendChild(el('td', {
+      text: ps.length ? ('第 ' + ps[0] + (ps.length > 1 ? '~' + ps[ps.length - 1] : '') + ' 节') : '',
+    }));
+    tr.appendChild(el('td', { text: str(it, 'reason', '') || '—' }));
+    const ops = el('td');
+    const btn = el('button', { attrs: { type: 'button' }, text: '撤销' });
+    btn.addEventListener('click', function () { deleteUnavail(str(it, 'id', '')); });
+    ops.appendChild(btn);
+    tr.appendChild(ops);
+    table.appendChild(tr);
+  });
+  box.appendChild(table);
+}
+
+async function loadUnavail() {
+  const errBox = $('unvErr');
+  showBanner(errBox, null);
+  try {
+    // 对象下拉：教师与场地的合集（组也可以请假，但学校日常用不到，先只列这两类）
+    if (!unvLoaded) {
+      const objs = await apiGet('/api/objects', withGroup({}));
+      const sel = $('unvObj');
+      if (sel) {
+        clear(sel);
+        sel.appendChild(el('option', { text: '（选择对象）', attrs: { value: '' } }));
+        (Array.isArray(objs) ? objs : []).forEach(function (o) {
+          const kind = str(o, 'kind', '');
+          if (kind !== 'user' && kind !== 'resource') return;
+          sel.appendChild(el('option', {
+            text: str(o, 'name', '') + '（' + (kind === 'user' ? '人' : '场地') + '）',
+            attrs: { value: str(o, 'id', '') },
+          }));
+        });
+      }
+      unvLoaded = true;
+    }
+    const body = await apiGet('/api/unavailability', withGroup({}));
+    renderUnavail(body);
+    setFoldState('unvSum', arr(body, 'items').length + ' 条不可用', 'ok');
+  } catch (e) {
+    showBanner(errBox, '加载失败：' + ((e && e.message) ? e.message : String(e)));
+    setFoldState('unvSum', '加载失败', 'error');
+  }
+}
+
+async function createUnavail() {
+  const errBox = $('unvErr');
+  showBanner(errBox, null);
+  const oid = ($('unvObj') && $('unvObj').value) || '';
+  const from = ($('unvFrom') && $('unvFrom').value) || '';
+  const to = ($('unvTo') && $('unvTo').value) || from;
+  if (!oid || !from) {
+    showBanner(errBox, '对象与起始日都要填。');
+    return;
+  }
+  try {
+    await apiPost('/api/unavailability', withGroup({}), {
+      object_id: oid,
+      date_from: from,
+      date_to: to,
+      periods: unvRangePeriods(),
+      reason: ($('unvReason') && $('unvReason').value) || '',
+    });
+    await loadUnavail();
+    await loadAll(true);   // 冲突数会变，必须重拉
+  } catch (e) {
+    showBanner(errBox, '登记失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function deleteUnavail(uid) {
+  const errBox = $('unvErr');
+  showBanner(errBox, null);
+  if (!uid) return;
+  try {
+    await apiDelete('/api/unavailability', withGroup({ id: uid }));
+    await loadUnavail();
+    await loadAll(true);
+  } catch (e) {
+    showBanner(errBox, '撤销失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+function bindUnavail() {
+  const details = $('unvDetails');
+  if (details) {
+    details.addEventListener('toggle', function () {
+      if (details.open && !details.dataset.loaded) {
+        details.dataset.loaded = '1';
+        loadUnavail();
+      }
+    });
+  }
+  const btn = $('unvBtn');
+  if (btn) btn.addEventListener('click', createUnavail);
+}
+
+document.addEventListener('DOMContentLoaded', bindUnavail);

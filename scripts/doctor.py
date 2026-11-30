@@ -133,6 +133,10 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/users"),
     ("POST", "/api/users/status"),
     ("POST", "/api/users/reset"),
+    # 对象不可用时段（卡 B）：三条
+    ("GET", "/api/unavailability"),
+    ("POST", "/api/unavailability"),
+    ("DELETE", "/api/unavailability"),
 })
 
 CHECKS: list[tuple[str, bool, str]] = []  # (名称, 是否通过, 说明)

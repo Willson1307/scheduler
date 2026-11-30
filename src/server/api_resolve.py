@@ -48,6 +48,7 @@ from . import auth
 from . import b3_kernels as K
 from . import b4_kernels as S
 from . import b_explain_kernels as X
+from . import b_unavailability_kernels as UB
 from . import config
 from .http_api import ApiError, json_body
 
@@ -220,6 +221,8 @@ def resolve_post(method, path, query, body, headers, context=None):
         org_id, movable_ids = _scope(conn, context["user_id"], group)
         slot_cfg = load_slot_config(conn, org_id)
         remaining_before = scan(conn, org_id, date_from, date_to, cfg=slot_cfg).count
+        # 起点也要算上「不可用」那部分，否则「3 → 0」的分母是假的
+        remaining_before += len(UB.overlaps(conn, org_id, date_from, date_to))
 
         # 🔴 快照必须在写入**之前**抓（例外 ⑧）：apply_plan 是原地 UPDATE，
         #    抓晚一步拿到的就是消解后的状态，撤销等于没撤。
@@ -230,6 +233,19 @@ def resolve_post(method, path, query, body, headers, context=None):
             cfg=slot_cfg,
             window_days=MODE_WINDOW_DAYS[mode],
         )
+
+        # 对象不可用（教师请假 / 教室维修）：消解器只认「日程 vs 日程」，
+        # 这类「日程 vs 人不在」的冲突它看不见，所以在它之后补一轮定向挪课。
+        # 🔴 只挪与该对象相关的日程（候选位置要求该日程**全部**参与对象同时有空），
+        #    别人的课一条不动 —— 这是本卡的核心诉求，也是原来消解最被诟病的地方。
+        reloc = UB.relocate(
+            conn, org_id, date_from, date_to,
+            movable_ids=movable_ids,
+            window_days=MODE_WINDOW_DAYS[mode],
+        )
+        conn.commit()
+        unavail_left = len(UB.overlaps(conn, org_id, date_from, date_to))
+        remaining_after += unavail_left
 
         snapshot_id = S.write_snapshot(
             conn,
@@ -258,6 +274,9 @@ def resolve_post(method, path, query, body, headers, context=None):
             "filtered_out_count": filtered_out,
             "termination": termination,
             "snapshot_id": snapshot_id,
+            # 卡 B：不可用导致的挪课单独报数，前端能说清「哪几节是被请假挤走的」
+            "unavailable_moved": reloc["moved"],
+            "unavailable_remaining": unavail_left,
         }
     finally:
         conn.close()

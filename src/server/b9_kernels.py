@@ -347,6 +347,14 @@ def create(
     会让例外先落库、后面回滚不掉（409 变成半写入）。
     默认 True，`api_exceptions` 的既有行为不变。
     """
+    # 硬约束（卡 B）：改到的时段若有参与对象处于「不可用」（请假/维修），一律拒绝。
+    # 放在写入之前：改成功了再报错等于数据已经被改坏，而老师只看到一条红色提示。
+    if mode == "move" and new_mask_week:
+        from . import b_unavailability_kernels as UB
+
+        UB.ensure_unavailability_tables(conn)
+        UB.assert_slot_available(conn, org_id, schedule_id, iso, new_mask_week)
+
     exception_id = new_exception_id()
     conn.execute(
         "INSERT INTO schedule_exceptions"

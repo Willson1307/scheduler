@@ -988,6 +988,73 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 自批 | 仍然 **403**（口径不因扩展而放松） |
 | 落库 | `UPDATE schedule_periodic SET slot_bitmap = ?`；**不 commit**，由 approve handler 同一事务提交 |
 
+---
+
+## 22. 对象不可用时段（教师请假 / 教室维修）（2026-11-30，卡 B）
+
+> 此前表达「张老师周三请假」只能把那天 5–8 条课一条条取消，而且一键消解会去动
+> **别人的**课。一次请假 = 8 次操作 + 一批看不懂的挪动，老师会直接放弃用系统。
+
+| 路由 | 用途 | 权限 |
+|---|---|---|
+| `GET /api/unavailability?group=&object_id=&from=&to=` | 列记录 | 组授权（未授权组 **403**，不是空列表） |
+| `POST /api/unavailability` | 登记一段不可用 | 覆盖该对象的组 **own** 档 |
+| `DELETE /api/unavailability?id=` | 撤销 | 同 POST |
+
+### 22.1 请求 / 响应
+
+```jsonc
+// POST body
+{"object_id":"obj_x","date_from":"2026-09-07","date_to":"2026-09-07",
+ "mask":"0x1FE","reason":"家中有事"}
+// 或（前端用这个：不拼掩码）
+{"object_id":"obj_x","date_from":"2026-09-07","periods":[1,2,3,4,5,6,7,8],"reason":"请假"}
+// 200 → {"ok":true,"item":{id,object_id,object_name,object_kind,
+//         date_from,date_to,mask,periods:[1..8],reason,created_by}}
+```
+
+| 项 | 内容 |
+|---|---|
+| `mask` | **当天位掩码**（`1<<节次`，`0x1FE` = 第 1~8 节），与 `POST /api/exceptions` 的 `new_mask` 同一套写法。位 0 无意义；`0` / 越界 → **400** |
+| `periods` | `[1..16]` 的节次数组，由**服务端**换算成掩码。前端不做位运算（AGENTS §8） |
+| 日期 | `date_to` 缺省 = `date_from`；`date_to < date_from` → 400；跨度 > **400 天** → 400（防手滑写成一学期） |
+| 重复 | 同对象 + 同区间 + 同掩码 → **409**（不静默覆盖、也不堆两行） |
+| 跳过审批 | **直接生效**。不可用是**事实**（人已经请假了），不是「请求」；走审批会让明天的课悬着 |
+| 审计 | 写 `ops_events`（谁/何时/对谁/哪几天）。⛔ **不写 `event_log`**：那是试用采集表（`org_kind` 只认 trial/demo、payload 有白名单），混进去会污染章程第八条(六)的资格项数据（同 P0-1 的 `import_events` 取舍） |
+| 表 | `object_unavailability(id, org_id, object_id, date_from, date_to, mask, reason, created_by, created_at)`，由 `b_unavailability_kernels.ensure_unavailability_tables` **幂等建表**（⛔ 不写进 `schema.sql`，见 docs/02 §六） |
+
+### 22.2 冲突侧（🔴 三条口径）
+
+| 项 | 内容 |
+|---|---|
+| 怎么算 | 「不可用 × 已有占用」求交：同对象、日期在区间内、节次有交集 → 一条 |
+| 形状 | 与真实冲突**同构**（`a`/`b`/`date`/`slots`/`readable` 全给），额外带 `reason:"unavailable"` 与 `unavailability:{id,object_id,reason,date_from,date_to,mask}` |
+| `b.schedule_id` | **空串**（这里没有第二条日程）。前端 `conflictTargets` 会跳过它，「提议改期」只指向真实那条 |
+| 计入 | 并入 `count` / `raw_count`，并额外给 `unavailable_count`（只在 >0 时附，干净数据响应逐字不变） |
+| 组口径可见集 | 闭包 **∪ 该组上有 `group_roles` 的账号**（教师不挂 `object_edges`，只算闭包会永远看不见教师请假；与 docs/06 §9 同源） |
+| ⛔ 为什么不改 `occupancy.py` | 占用语义有两条读取路径（展开 / 硬冲突），只改一处就是 R7.2 明令 revert 的形态；那是单独立项的破坏性变更。本卡只在服务端层做求交 |
+| 开销 | 没有不可用记录时**提前返回**，不重建占用 —— /api/conflicts 的既有耗时不受影响 |
+
+### 22.3 消解侧
+
+`POST /api/resolve` 在跑完原有「日程 vs 日程」消解后，追加一轮**定向挪课**：
+
+| 项 | 内容 |
+|---|---|
+| 只动谁 | 只挪**与不可用对象相关**的日程；候选位置要求该日程**全部**参与对象 + 资源同时有空，且不在任何不可用时段 |
+| 顺序 | ① 同一天换节次（代价最小，写一条 `schedule_exceptions(mode='move')`）→ ② 前后几天同节次（撤原那天 `cancel` + 补一条一次性活动） |
+| 🔴 跨天为什么不能只写 move | `schedule_exceptions.new_mask` 是「当天位」；把周二的位置画在周一的日期上会**表面成功、课表仍错** |
+| 响应 | 新增 `unavailable_moved` / `unavailable_remaining`；`remaining_after` 含不可用那部分 |
+| 撤销 | 快照新增 `exceptions` 字段（当时已存在的例外 id）；`revert` 会删掉快照之后**新增**的例外。旧快照没有该键 → 不猜、不删 |
+
+### 22.4 硬约束
+
+| 项 | 内容 |
+|---|---|
+| 判定 | 日程的参与对象（含资源）在目标时段不可用 → **409**，文案指明哪几节被挡 |
+| 用在哪 | `b9_kernels.create(mode='move')`（临时微调）与消解挪课共用同一处判定（`assert_slot_available`） |
+| 为什么必须拦 | 不拦就是「改成功了但课表看不见课」——本项目最痛的静默失效形态 |
+
 ## 变更记录
 
 | 日期 | 变更 | 谁改的 |
@@ -1012,3 +1079,4 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-29 | **§21 追加取消某次**（卡 D1c）：`once+delete+date`；只校验「有效期 / 当天有课 / 无既有例外」，不跑硬约束（取消只减占用）；`b9_kernels.create` 增 `commit=False` 保证审批事务原子性（原实现无条件 commit，例外会残留） | 队长（AI 辅助） |
 | 2026-11-29 | **§14 补前端入口**（卡 D2）：审批卡片加「审计轨迹」弹层，消费既有 `GET /api/approvals/events`；不新增接口、不改后端；可见性仍由 `can_view_request` 决定，前端不过滤 | 队长（AI 辅助） |
 | 2026-11-30 | **§16.1a 走班/分层（班内分组）+ §18 按班导出含全部下级**（卡 A1）：classes 的「上级」可写本文件更靠前的班 → 三层嵌套（年级→班→分组）；students「班级」可填分组名；判定引擎**零改动**（分组是不同对象，走班同节 0 冲突；全班课与走班课同节仍报冲突）；导出按班时范围 = 该班全部下级、班级列写班名。纯追加 | 队长（AI 辅助） |
+| 2026-11-30 | **新增 §22 对象不可用时段**（卡 B）：`GET/POST/DELETE /api/unavailability`（当天位掩码 / `periods` 别名、直接生效、审计写 `ops_events`）；冲突侧并入 `reason="unavailable"` 条目（不改 occupancy.py，无记录时零开销）；消解侧只挪与该对象相关的日程（同日换节次 / 跨天撤原+补一次）；改到不可用时段一律 409。纯追加 | 队长（AI 辅助） |

@@ -17,7 +17,7 @@
 <title>时之交响 TimeSymphony · 课表与活动调度</title>
 <!-- 标签页图标：相对路径 + 同一版本号（与 app.js 一起被 ASSET_VERSION 驱动）。
      带 type="image/svg+xml" 让浏览器直接按 SVG 解析，不必靠嗅探。 -->
-<link rel="icon" type="image/png" href="favicon.png?v=20270104">
+<link rel="icon" type="image/png" href="favicon.png?v=20270105">
 <style>
   /* ===== 设计令牌：集中在此，页面其余处只引用变量 =====
      中文学术风格：白底、深蓝主色、红色系标冲突；无动画（现场投影可能不稳）。 */
@@ -1077,6 +1077,7 @@
     /* 屏幕上的一切都不打：只留 #printRoot（一页一班） */
     body > header, #layout, #loginPanel, #loginBar, #fatal, #tipLayer,
     #secConflict, #secImport, #secObjImport, #secTerm, #secResult,
+    #secUsers, #secUnavail,
     #secRequests, #secWeek > .sec-head { display: none !important; }
     #printRoot { display: block !important; }
     #printRoot .print-class { page-break-after: always; }
@@ -1570,6 +1571,61 @@
   </section>
 
 
+<!-- ---------- 对象不可用（2026-11-30 卡 B）：教师请假 / 教室维修 ----------
+     🔴 直接生效、不走审批：人已经请假了，走审批会让明天的课在系统里悬着。
+     🔴 节次用「第几节到第几节」选，前端**不拼掩码**（AGENTS §8：前端不做位运算），
+        换算全部由服务端做。 -->
+  <section id="secUnavail">
+    <div class="sec-head">
+      <h2>对象不可用 <span class="hint">教师请假 / 教室维修</span></h2>
+      <span id="unvSum" class="fold-state">尚未加载</span>
+    </div>
+    <div id="unvErr" class="banner error" role="alert" hidden></div>
+    <details id="unvDetails" class="fold">
+      <summary>展开登记与列表</summary>
+      <div class="slot-form">
+        <div class="field">
+          <label for="unvObj">对象</label>
+          <select id="unvObj"><option value="">（先展开加载）</option></select>
+        </div>
+        <div class="field">
+          <label for="unvFrom">起始日</label>
+          <input id="unvFrom" type="date">
+        </div>
+        <div class="field">
+          <label for="unvTo">结束日</label>
+          <input id="unvTo" type="date">
+        </div>
+        <div class="field">
+          <label for="unvP1">从第几节</label>
+          <select id="unvP1">
+            <option value="1">1</option><option value="2">2</option><option value="3">3</option>
+            <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+            <option value="7">7</option><option value="8">8</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="unvP2">到第几节</label>
+          <select id="unvP2">
+            <option value="1">1</option><option value="2">2</option><option value="3">3</option>
+            <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+            <option value="7">7</option><option value="8">8</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="unvReason">原因</label>
+          <input id="unvReason" type="text" maxlength="40" placeholder="请假 / 维修 / 教研">
+        </div>
+        <div class="field">
+          <label>&nbsp;</label>
+          <button id="unvBtn" class="primary" type="button">登记不可用</button>
+        </div>
+      </div>
+      <p class="note">登记后冲突清单会多出「不可用」条目；一键消解只会挪这个对象的课，别人的课不动。</p>
+      <div id="unvList"><div class="empty">尚未加载。</div></div>
+    </details>
+  </section>
+
 <!-- ---------- 账号管理（2026-11-29 卡 C2） ----------
      🔴 可见范围由服务端决定（授权组的 user 后代 + 在组上有授权的账号 + 自己），
         前端**不做过滤**：多列一个就是越权，少列一个用户就以为账号丢了。
@@ -1752,8 +1808,8 @@
 <!-- 版本号唯一来源 = src/server/config.py 的 ASSET_VERSION；本文件三处 ?v= 必须与它一致。
      版本沿革写在 config.py 的注释里（服务端文件，不会随页面下发）。
      ⛔ 不要在这里记流水：这是 HTML 注释，闭合符写错一行就会整段漏到页面上（2026-11-13 已踩过）。 -->
-<script src="brand-icon.js?v=20270104"></script>
-<script src="app.js?v=20270104"></script>
+<script src="brand-icon.js?v=20270105"></script>
+<script src="app.js?v=20270105"></script>
 
 <!-- 打印容器（卡 B3）：平时 display:none，点「打印」时由 app.js 填充，@media print 里才显示 -->
 <div id="printRoot" aria-hidden="true"></div>
