@@ -321,6 +321,22 @@ def ensure_user_columns(conn: sqlite3.Connection) -> int:
     return added
 
 
+def ensure_schedule_columns(conn: sqlite3.Connection) -> int:
+    """给旧库补 `schedules.makeup_of`（卡 C，幂等，返回本次补了几列）。
+
+    为什么需要：`init_db` 只在**库文件不存在**时建表；已存在的 demo/trial 库
+    不会因为 schema.sql 多了一列就自动有 —— 导出要读这一列标「补课」，
+    缺列会整条导出 500，而 /api/health 仍 200（假绿灯，本项目最痛的形态）。
+    范式同 `ensure_user_columns`：PRAGMA 探测 + ADD COLUMN，⛔ 不用 try/except pass。
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(schedules)").fetchall()}
+    if "makeup_of" in cols:
+        return 0
+    conn.execute("ALTER TABLE schedules ADD COLUMN makeup_of TEXT")
+    conn.commit()
+    return 1
+
+
 def ensure_weekend_slots(conn: sqlite3.Connection) -> int:
     """为每个组织的周六（6）、周日（7）补槽位行，返回补入行数。
 
@@ -391,6 +407,7 @@ def ensure_database(cfg: ServerConfig) -> dict:
     conn = connect(cfg.db_path)
     try:
         user_columns_added = ensure_user_columns(conn)
+        ensure_schedule_columns(conn)   # 卡 C：schedules.makeup_of（幂等）
         weekend_added = ensure_weekend_slots(conn)
     finally:
         conn.close()
