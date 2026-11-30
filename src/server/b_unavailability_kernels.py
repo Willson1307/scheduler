@@ -388,8 +388,15 @@ def overlaps(conn: sqlite3.Connection, org_id: str, d0: date, d1: date) -> list[
     for r in ranges:
         by_obj.setdefault(r["object_id"], []).append(r)
 
+    # 🔴 只重建「不可用覆盖到的那几天」的占用，不重建整个窗口（通常是 62 天）：
+    #    一天请假却重算一学期，会让 /api/conflicts 从 3.1s 涨到 3.4s（实测 60 班），
+    #    而这只是为了一条记录。窗口本身仍按调用方给的 d0/d1 过滤。
+    lo = max(d0, min(date.fromisoformat(r["date_from"]) for r in ranges))
+    hi = min(d1, max(date.fromisoformat(r["date_to"]) for r in ranges))
+    if lo > hi:
+        return []
     cfg = load_slot_config(conn, org_id)
-    entries = build_occupancy(conn, org_id, d0, d1, cfg=cfg, expand_groups=False)
+    entries = build_occupancy(conn, org_id, lo, hi, cfg=cfg, expand_groups=False)
 
     out: list[dict] = []
     seen: set[tuple] = set()
