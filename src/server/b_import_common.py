@@ -287,3 +287,65 @@ def build_template(kind: str) -> str:
             f"type 必须是 {'/'.join(TEMPLATES)} 之一，收到 {kind!r}",
         )
     return text
+
+
+# ---------------------------------------------------------------------------
+# 6. 出错行回传（B1，2026-11-29）
+# ---------------------------------------------------------------------------
+
+#: 出错行 CSV 的行数上限（与单次导入上限一致；超了这个量本来就得整份重做）
+ERRORS_CSV_MAX_ROWS = MAX_ROWS
+
+#: 出错行 CSV 的列名（固定两列在最前，后面接原表头）
+ERRORS_CSV_HEAD = ("原文件行号", "错误说明")
+
+
+def build_errors_csv(
+    header: list[str],
+    rows: list[tuple[int, list[str]]],
+    errors: list[dict],
+    line_offset: int = 0,
+) -> str:
+    """把出错行原样导出成 CSV（原表头 + 一列「错误说明」），供老师下载后直接改。
+
+    为什么要有（而不是只回 `[{line, message}]`）：
+      老师在 Excel 里靠行号一行行找，改完再导一次；中间若删了行，行号全变，
+      又得重找。直接给一份「只含出错行、带原列值、带原因」的 CSV，
+      改完存回去就能重导，行号与内容永远对得上。
+
+    列顺序：`原文件行号`、`错误说明`，然后是**原表头**各列（原值不动）。
+    `line_offset`：分批导入时前端传的批偏移，把批内行号换算成原文件行号
+      （不传就是批内行号；单批导入时两者相同）。
+
+    ⚠️ 只回给本次请求的已登录会话：**不落库、不进日志、不进 import_events**
+    （隐私红线，见本模块头）。
+    """
+    if not errors:
+        return ""
+    reasons: dict[int, list[str]] = {}
+    for item in errors:
+        line = item.get("line")
+        if not isinstance(line, int):
+            continue
+        reasons.setdefault(line, []).append(str(item.get("message") or "").strip())
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")   # CRLF：Excel 双击不乱行
+    writer.writerow([*ERRORS_CSV_HEAD, *header])
+    emitted = 0
+    for line_no, cells in rows:
+        if line_no not in reasons:
+            continue
+        if emitted >= ERRORS_CSV_MAX_ROWS:
+            break
+        padded = list(cells) + [""] * (len(header) - len(cells))
+        writer.writerow(
+            [line_no + line_offset, "；".join(reasons[line_no]), *padded[: len(header)]]
+        )
+        emitted += 1
+    return buf.getvalue()
+
+
+def errors_filename(prefix: str = "导入错误行") -> str:
+    """下载用的文件名（前端直接拿它当 a.download；带 .csv 才不会被浏览器改名）。"""
+    return f"{prefix}.csv"

@@ -69,7 +69,7 @@ const AUTH_KEY = 'sk_auth_v1';
  *     存了就等于把口令明文写到共用电脑的 localStorage（AGENTS §8 红线）。 */
 const LAST_LOGIN_KEY = 'sk_last_login';
 const AUTH_SLIDE_MS = 12 * 60 * 60 * 1000;   // 单次有效期（每次成功取数后续期）
-const AUTH_ABS_MS = 24 * 60 * 60 * 1000;     // 登录后的绝对上限
+const AUTH_ABS_MS = 7 * 24 * 60 * 60 * 1000;  // 登录后的绝对上限（= 服务端令牌 TTL 7 天，C3）
 
 /** localStorage 句柄。🔴 隐私模式 / 沙箱 iframe 下**取属性本身**就可能抛 → 一律 try。 */
 function _ls() {
@@ -93,7 +93,9 @@ function authValid(r, now) {
   if (typeof r.exp !== 'number' || !isFinite(r.exp)) return false;
   if (r.loginAt <= 0 || r.loginAt > now + 60000) return false;   // 时钟回拨 / 伪造未来时间
   if (r.exp <= r.loginAt) return false;                          // exp 必须晚于 loginAt
-  if (r.exp > r.loginAt + AUTH_ABS_MS) return false;             // 伪造远期 exp 也要被 24h 挡住
+  if (r.exp > r.loginAt + AUTH_ABS_MS) return false;             // 伪造远期 exp 也要被上限挡住
+  // C3：服务端给的 expires_at 是硬边界（7 天），本地不能比它活得久
+  if (typeof r.serverExp === 'number' && isFinite(r.serverExp) && now >= r.serverExp) return false;
   return r.exp > now;
 }
 
@@ -139,19 +141,27 @@ function saveAuth(opts) {
   if (o.keepExpiry) {
     const prev = readAuth();
     if (!prev || prev.token !== state.token) return false;
-    return _writeAuth({
+    const rec = {
       v: 1, token: prev.token, user: prev.user,
       groupId: state.groupId || '', loginAt: prev.loginAt, exp: prev.exp,
-    });
+    };
+    if (typeof prev.serverExp === 'number') rec.serverExp = prev.serverExp;
+    return _writeAuth(rec);
   }
   const now = Date.now();
   state.authDeadline = now + AUTH_ABS_MS;
   state.authTouchedAt = now;
   scheduleAuthDeadline();
-  return _writeAuth({
+  const rec = {
     v: 1, token: state.token, user: state.user,
     groupId: state.groupId || '', loginAt: now, exp: now + AUTH_SLIDE_MS,
-  });
+  };
+  // C3：把服务端有效期也存下来（秒 → 毫秒）；没有就退化为本地上限
+  if (typeof state.serverExpSec === 'number' && state.serverExpSec > 0) {
+    rec.serverExp = state.serverExpSec * 1000;
+    rec.exp = Math.min(rec.exp, rec.serverExp);
+  }
+  return _writeAuth(rec);
 }
 
 /** 清本机记录（⛔ 服务端令牌不会因此失效——无吊销接口，文案不得写成「安全退出」）。 */
@@ -173,7 +183,10 @@ function touchAuth() {
   if (state.authTouchedAt && now - state.authTouchedAt < 60000) return false;
   const prev = readAuth();
   if (!prev || prev.token !== state.token) return false;
-  const exp = Math.min(now + AUTH_SLIDE_MS, prev.loginAt + AUTH_ABS_MS);
+  let exp = Math.min(now + AUTH_SLIDE_MS, prev.loginAt + AUTH_ABS_MS);
+  if (typeof prev.serverExp === 'number' && isFinite(prev.serverExp)) {
+    exp = Math.min(exp, prev.serverExp);   // C3：服务端 7 天是硬边界
+  }
   if (exp <= now) {
     endSession({ clearStorage: true, msg: '登录已超过 24 小时，请重新登录。' });
     return false;
@@ -599,6 +612,18 @@ function paintRestoring() {
  */
 function endSession(opts) {
   const o = opts || {};
+  // C3：退出登录要让服务端令牌失效（无状态令牌只删本地 = 令牌仍可用 7 天）。
+  // fire-and-forget：断网/401 时不能把用户卡在页面上，本地照样清。
+  if (state.token) {
+    try {
+      fetch(new URL('/api/logout', window.location.origin).toString(), {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json', Accept: 'application/json' }),
+        body: '{}',
+        keepalive: true,   // 页面正在关闭时也要发出去
+      }).catch(function () { /* 忽略：本地清理不依赖它 */ });
+    } catch (e) { /* 忽略 */ }
+  }
   // 先清内容再改状态：避免任何一帧出现「未登录 + 旧课表」
   clearPrivateView();
   if (o.clearStorage) clearAuth();
@@ -682,6 +707,13 @@ function throwHttpError(res, body, sentToken) {
   // rrr4vM：把原始响应体挂上——409 的结构化 exception_id 在里面，
   // 前端不必再从 message 字符串里正则抠（抠法留作兜底）。
   err.body = body;
+  // C1：未改密账号的 403 与「组权限丢失」是两件事。
+  // 在这里统一标记并弹改密层，调用方的 fallbackGroup403 看到 pwdRequired 就跳过，
+  // 否则会「清组 → 回退 → 再 403 → 再清组」循环，表现为功能时好时坏。
+  if (res.status === 403 && extractCode(body) === 'password_change_required') {
+    err.pwdRequired = true;
+    openForcePwd();
+  }
   throw err;
 }
 
@@ -792,6 +824,8 @@ function extractMessage(body) {
  */
 function extractCode(body) {
   if (!body || typeof body !== 'object') return null;
+  // C1：未改密/改密相关错误码放在**顶层** code（也可能同时出现在 error.code 里）
+  if (typeof body.code === 'string') return body.code;
   const e = body.error;
   if (e && typeof e === 'object' && typeof e.code === 'string') return e.code;
   return null;
@@ -1883,6 +1917,7 @@ async function doLogin() {
   btn.disabled = true;
   const epoch = state.authEpoch;   // 登录在途时用户点了退出 / 会话超时 → 晚到响应必须丢弃
   let ok = false;
+  let needPwdChange = false;   // C1：初始口令账号先改密，再由弹层触发 loadAll
   try {
     const body = await apiPost('/api/login', {}, { login: name, password: pwd });
     if (epoch !== state.authEpoch) return;
@@ -1892,6 +1927,7 @@ async function doLogin() {
       showBanner($('loginErr'), '登录失败：没拿到登录凭证，请重试。');
       return;
     }
+    if (typeof body.expires_at === 'number') state.serverExpSec = body.expires_at;
     const gid = str(body, 'default_group_id', '');
     if (gid) state.groupId = gid;   // 默认组＝该用户所在的最高组（契约 §1，队长 10-01 定）
     $('loginPwd').value = '';
@@ -1903,6 +1939,8 @@ async function doLogin() {
     ok = true;
     // 记住登录名（只记名，不记口令）。存储被禁时静默跳过 —— 不影响本次登录。
     try { const ls = _ls(); if (ls) ls.setItem(LAST_LOGIN_KEY, name); } catch (e) { /* 隐私模式 */ }
+    // C1：初始口令账号先弹改密层（改完由弹层自己 loadAll），不先进主界面再报 403
+    needPwdChange = afterLoginPwdCheck(body);
   } catch (e) {
     if (epoch !== state.authEpoch) return;
     // 🔴 2026-11-10 文案纠正：原文写「连续失败 5 次将锁定 15 分钟」——
@@ -1920,7 +1958,7 @@ async function doLogin() {
   }
   // 🔴 取数放在 try 之外：loadAll 失败不能显示成「登录失败」，
   //    否则会出现「提示登录失败，但本机其实已有有效凭证」的自相矛盾。
-  if (ok) await loadAll();
+  if (ok && !needPwdChange) await loadAll();
 }
 
 /** 组切换器。只列有授权的组——后端不返回未授权的组，前端不做灰显（契约 §2）。 */
@@ -2131,6 +2169,8 @@ async function loadAll(retried) {
     if (!sessionOk()) return false;
     // 403 ＝ 这个组没权限（不是登出）：回退一次再重跑
     if (e.status === 403 && !retried) {
+      // C1：未改密导致的 403 不是「组权限丢失」，不能清组回退（会死循环）
+      if (e.pwdRequired) return false;
       fallbackGroup403();
       return loadAll(true);
     }
@@ -2145,6 +2185,8 @@ async function loadAll(retried) {
     if (!state.token) return false;
     if (!sessionOk()) return false;
     if (e.status === 403 && !retried) {
+      // C1：未改密导致的 403 不是「组权限丢失」，不能清组回退（会死循环）
+      if (e.pwdRequired) return false;
       fallbackGroup403();
       return loadAll(true);
     }
@@ -3204,6 +3246,14 @@ function renderRequestItem(req) {
   if (approver) meta.push('处理人 ' + approver);
   if (meta.length) li.appendChild(el('div', { cls: 'mt', text: meta.join(' · ') }));
 
+  // 审计轨迹（D2）：每条请求都能看「谁提的 / 谁批的 / 什么时候 / 前后值」。
+  // 可见性由后端 can_view_request 决定（本人或档位严格高于提出人），前端不做过滤。
+  const auditBtn = el('button', { attrs: { type: 'button' }, text: '审计轨迹' });
+  auditBtn.addEventListener('click', function () {
+    openAuditTrail(str(req, 'id', '') || str(req, 'request_id', ''));
+  });
+  li.appendChild(auditBtn);
+
   // 动作按钮（按 reqActions 决定；终态不出按钮）
   const acts = reqActions(req);
   if (acts.length) {
@@ -3626,6 +3676,36 @@ function csvBatches(buf, batchRows) {
   return out;
 }
 
+/**
+ * 通用 CSV 下载：把文本做成 Blob 触发浏览器下载（模板、错误行、课表导出共用）。
+ *
+ * 🔴 必须带 BOM（\ufeff）：否则 Excel 双击打开中文全是乱码，
+ *    老师会以为「导出坏了」。三处各写一遍必然有一处忘了 BOM，所以只留这一个。
+ */
+function downloadCsv(filename, content) {
+  const blob = new Blob(['\ufeff' + (content || '')], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || '导出.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+/** 错误列表下挂一个「下载错误行」按钮（后端 400 带了 errors_csv 才有）。 */
+function appendErrorsCsvButton(box, e) {
+  const body = (e && e.body) || null;
+  const csv = body && body.errors_csv;
+  if (!csv) return;
+  const btn = el('button', { type: 'button', text: '下载错误行（改完可直接重导）' });
+  btn.addEventListener('click', function () {
+    downloadCsv((body && body.errors_filename) || '导入错误行.csv', csv);
+  });
+  box.appendChild(btn);
+}
+
 /** 把后端两种错误形状统一成 [{line, message}]。 */
 function importErrorsOf(body, status) {
   const list = (body && Array.isArray(body.errors)) ? body.errors : [];
@@ -3678,6 +3758,30 @@ function renderImportResult(body, dryRun) {
   }
 }
 
+/**
+ * 导入前的「文件类型 + 体积」闸门（课表导入与对象导入共用一处）。
+ *
+ * 🔴 为什么必须拦 .xlsx：它是 zip 包（魔数 PK\x03\x04），服务端按编码去解只会得到
+ *    「CSV 编码既不是 UTF-8 也不是 GB18030」。用户看到这句话会去反复改编码，
+ *    改十次也不会对。后缀拦一次，省一整轮排查；服务端那道魔数拦截是第二道保险
+ *    （有人 curl 直接打接口时仍会得到正确文案）。
+ *
+ * 返回 true 表示已拦下（调用方直接 return）。
+ */
+function rejectBadImportFile(file, errBox) {
+  const lower = (file.name || '').toLowerCase();
+  if (/\.(xlsx|xlsm|xls)$/.test(lower)) {
+    showBanner(errBox, '这是 Excel 工作簿，不是 CSV：请在 Excel 里「另存为 → CSV UTF-8」后再导入。');
+    return true;
+  }
+  // 与服务端 MAX_BODY_BYTES 同口径（1MB）：前端先拦一次，省一次注定失败的上传
+  if (file.size > 1024 * 1024) {
+    showBanner(errBox, '文件 ' + Math.ceil(file.size / 1024) + 'KB 超过 1MB 上限，请拆分后分批导入。');
+    return true;
+  }
+  return false;
+}
+
 async function runImport() {
   const btn = $('impBtn');
   const errBox = $('impErr');
@@ -3693,11 +3797,8 @@ async function runImport() {
     showBanner(errBox, '请先选择一个 CSV 文件。');
     return;
   }
-  // 与服务端 MAX_BODY_BYTES 同口径（1MB）：前端先拦一次，省一次注定失败的上传
-  if (file.size > 1024 * 1024) {
-    showBanner(errBox, '文件 ' + Math.ceil(file.size / 1024) + 'KB 超过 1MB 上限，请拆分后分批导入。');
-    return;
-  }
+  // 类型 + 体积统一闸门（.xlsx 若放行，服务端只会回「编码不对」—— 见函数注释）
+  if (rejectBadImportFile(file, errBox)) return;
   const dryRun = !($('impCommit') && $('impCommit').checked);
 
   btn.disabled = true;
@@ -3723,6 +3824,8 @@ async function runImport() {
       btn.textContent = '导入中 ' + (i + 1) + '/' + batches.length + '…';
       const url = new URL('/api/import/csv', window.location.origin);
       url.searchParams.set('dry_run', dryRun ? 'true' : 'false');
+      // B1：把批偏移告诉后端，errors_csv 的「原文件行号」才能直接对上 Excel 行
+      url.searchParams.set('line_offset', String(i === 0 ? 0 : (b.firstLine - 2)));
       let res;
       try {
         res = await fetch(url.toString(), {
@@ -3771,6 +3874,7 @@ async function runImport() {
       ul.appendChild(el('li', { text: line + ((it && it.message) || '') }));
     });
     box.appendChild(ul);
+    appendErrorsCsvButton(box, e);
     openFold('impDetails');
     setFoldState('impSum', '导入失败，见逐行说明', 'error');
   } finally {
@@ -5452,18 +5556,8 @@ async function downloadImportTemplate() {
   const t = ($('objType') && $('objType').value) || 'classes';
   try {
     const body = await apiGet('/api/import/template', { type: t });
-    // 🔴 必须带 BOM（\ufeff）：否则 Excel 双击打开中文全乱码，老师会以为模板本身是坏的
-    const blob = new Blob(['\ufeff' + ((body && body.content) || '')], {
-      type: 'text/csv;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = (body && body.filename) || ('导入模板-' + t + '.csv');
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    // BOM 由 downloadCsv 统一补（三处下载共用，避免某一处忘了）
+    downloadCsv((body && body.filename) || ('导入模板-' + t + '.csv'), (body && body.content) || '');
   } catch (e) {
     showBanner(errBox, '模板下载失败：' + ((e && e.message) ? e.message : String(e)));
   }
@@ -5489,16 +5583,8 @@ async function runObjectImport() {
     showBanner(errBox, '请先选择一个 CSV 文件。');
     return;
   }
-  // .xlsx 是压缩包，服务端解不出编码只会回「编码不对」——在这里先拦住，说人话
-  const lower = (file.name || '').toLowerCase();
-  if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
-    showBanner(errBox, '这是 Excel 工作簿，不是 CSV：请在 Excel 里「另存为 → CSV UTF-8」后再导入。');
-    return;
-  }
-  if (file.size > 1024 * 1024) {
-    showBanner(errBox, '文件 ' + Math.ceil(file.size / 1024) + 'KB 超过 1MB 上限，请拆分后分批导入。');
-    return;
-  }
+  // 类型 + 体积统一闸门（与课表导入同一函数：文案只有一处，不会漂移）
+  if (rejectBadImportFile(file, errBox)) return;
   const dryRun = !($('objCommit') && $('objCommit').checked);
 
   btn.disabled = true;
@@ -5543,6 +5629,7 @@ async function runObjectImport() {
       ul.appendChild(el('li', { text: line + ((it && it.message) || '') }));
     });
     box.appendChild(ul);
+    appendErrorsCsvButton(box, e);
     openFold('objDetails');
     setFoldState('objSum', '导入失败，见逐行说明', 'error');
   } finally {
@@ -5804,3 +5891,417 @@ function bindTermConfig() {
 }
 
 document.addEventListener('DOMContentLoaded', bindTermConfig);
+
+/* =============================================================================
+ * 15. 课表导出与打印（2026-11-29 卡 B3）
+ * -----------------------------------------------------------------------------
+ * 🔴 为什么不在前端用 grid/titles 拼：那是**对象维度**的格子，没有班级名、
+ *    没有教师、没有教室，而且 titles 组装时把 schedule_id 去重丢掉了 ——
+ *    同名两门课会被合并成一条。导出必须由后端按源表聚合（见 b_export_kernels）。
+ *
+ * 🔴 行粒度：一行 = 一个 (日期, 节次, 班级)。学校要「按班打印 / 按班筛选」，
+ *    一行塞三个班在 Excel 里既不能排序也不能透视。
+ * ========================================================================== */
+
+/** 当前查看对象是班级时才按班导出；选了教师/学生就整组导出（服务端也会校验 kind）。 */
+function exportObjectId() {
+  const sel = $('objSel');
+  const oid = (sel && sel.value) || '';
+  if (!oid) return '';
+  const objs = arr(state, 'objects');
+  for (let i = 0; i < objs.length; i++) {
+    if (objs[i] && objs[i].id === oid) return objs[i].kind === 'group' ? oid : '';
+  }
+  return '';
+}
+
+async function exportSchedules() {
+  const errBox = $('weekErr');
+  showBanner(errBox, null);
+  const params = withGroup({ format: 'csv' });
+  const oid = exportObjectId();
+  if (oid) params.object_id = oid;
+  try {
+    const body = await apiGet('/api/export/schedules', params);
+    downloadCsv((body && body.filename) || '课表.csv', (body && body.content) || '');
+    setStatus('ok', '已导出 ' + ((body && body.count) || 0) + ' 行（Excel 可直接打开）');
+  } catch (e) {
+    showBanner(errBox, '导出失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+/** 把打印数据渲染进 #printRoot（一页一班；只用 el/textContent，不用 innerHTML）。 */
+function renderPrintRoot(body) {
+  const root = $('printRoot');
+  if (!root) return;
+  clear(root);
+  const days = arr(body, 'days');
+  const periods = arr(body, 'periods');
+  const classes = arr(body, 'classes');
+  const week = (body && body.week) || {};
+
+  classes.forEach(function (cls) {
+    const page = el('div', { cls: 'print-class' });
+    page.appendChild(el('h2', { text: (cls.name || '') + ' · 周课表' }));
+    page.appendChild(el('p', {
+      cls: 'print-meta',
+      text: (week.from || '') + ' ~ ' + (week.to || '') + '（共 ' + arr(cls, 'rows').length + ' 节）',
+    }));
+
+    // 索引：日期|节次 → 该格的文字（可能多条：同班同一节被两门课占用时都打出来）
+    const cell = {};
+    arr(cls, 'rows').forEach(function (r) {
+      const key = r.date + '|' + r.idx;
+      const line = r.title + (r.teacher ? '（' + r.teacher + '）' : '') +
+                   (r.room ? ' ' + r.room : '');
+      if (!cell[key]) cell[key] = [];
+      cell[key].push(line);
+    });
+
+    const table = el('table');
+    const head = el('tr');
+    head.appendChild(el('th', { text: '节次' }));
+    days.forEach(function (d) {
+      head.appendChild(el('th', { text: (d.weekday || '') + ' ' + (d.date || '').slice(5) }));
+    });
+    table.appendChild(head);
+
+    periods.forEach(function (p) {
+      const tr = el('tr');
+      const label = '第 ' + p.idx + ' 节' + (p.start ? '\n' + p.start + '-' + p.end : '');
+      tr.appendChild(el('td', { text: label }));
+      days.forEach(function (d) {
+        const lines = cell[d.date + '|' + p.idx] || [];
+        tr.appendChild(el('td', { text: lines.join('\n') }));
+      });
+      table.appendChild(tr);
+    });
+    page.appendChild(table);
+    root.appendChild(page);
+  });
+}
+
+async function printSchedules() {
+  const errBox = $('weekErr');
+  showBanner(errBox, null);
+  if (USE_MOCK) {
+    showBanner(errBox, '离线演示（mock）不支持打印：请连真实服务。');
+    return;
+  }
+  const params = withGroup({ format: 'print' });
+  const oid = exportObjectId();
+  if (oid) params.object_id = oid;
+  try {
+    const body = await apiGet('/api/export/schedules', params);
+    if (!arr(body, 'classes').length) {
+      showBanner(errBox, '这周没有可打印的课。');
+      return;
+    }
+    renderPrintRoot(body);
+    window.print();   // 打印样式只留 #printRoot；取消打印也不会影响页面
+  } catch (e) {
+    showBanner(errBox, '打印准备失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+function bindExportPrint() {
+  const ex = $('exportBtn');
+  if (ex) ex.addEventListener('click', exportSchedules);
+  const pr = $('printBtn');
+  if (pr) pr.addEventListener('click', printSchedules);
+}
+
+document.addEventListener('DOMContentLoaded', bindExportPrint);
+
+/* =============================================================================
+ * 16. 强制改密（2026-11-29 卡 C1）
+ * -----------------------------------------------------------------------------
+ * 为什么要弹层而不是「跳到一个改密页」：本项目是单页，不做多页跳转（AGENTS §8）。
+ *
+ * 🔴 关键：后端是**真闸门**（未改密账号的写请求一律 403 + code=password_change_required），
+ *    前端弹层只是让用户有路可走。只做前端拦截等于没做 —— 绕过页面直接调接口照样能写。
+ * ========================================================================== */
+
+let pwdModal = null;
+
+function closeForcePwd() {
+  if (pwdModal) {
+    closeModal(pwdModal);
+    pwdModal = null;
+  }
+}
+
+/** 弹出强制改密层（重复调用不会叠加）。 */
+function openForcePwd() {
+  if (pwdModal) return;
+  const refs = modalOverlay();
+  pwdModal = refs.ov;
+  const box = refs.box;
+
+  box.appendChild(el('h3', { text: '请先修改初始密码' }));
+  box.appendChild(el('p', {
+    cls: 'note',
+    text: '初始口令是一次性的，改完才能改课表/导入/审批等写操作（浏览不受影响）。',
+  }));
+
+  const errBox = el('div', { cls: 'banner error', attrs: { role: 'alert', hidden: 'hidden' } });
+  const oldI = el('input', { attrs: { type: 'password', placeholder: '当前口令', autocomplete: 'current-password' } });
+  const newI = el('input', { attrs: { type: 'password', placeholder: '新口令（至少 8 位，字母/数字/符号任两类）', autocomplete: 'new-password' } });
+  const repI = el('input', { attrs: { type: 'password', placeholder: '再输一次新口令', autocomplete: 'new-password' } });
+  [oldI, newI, repI].forEach(function (node) {
+    const wrap = el('div', { cls: 'field' });
+    wrap.appendChild(node);
+    box.appendChild(wrap);
+  });
+
+  const btn = el('button', { cls: 'primary', attrs: { type: 'button' }, text: '保存新口令' });
+  btn.addEventListener('click', async function () {
+    showBanner(errBox, null);
+    if (!oldI.value || !newI.value) {
+      showBanner(errBox, '当前口令与新口令都要填。');
+      return;
+    }
+    if (newI.value !== repI.value) {
+      showBanner(errBox, '两次输入的新口令不一致。');
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const body = await apiPost('/api/password', {}, { old: oldI.value, new: newI.value });
+      if (body && body.token) {
+        state.token = body.token;
+        saveAuth();          // 换掉本地令牌，避免继续用旧的那个
+      }
+      closeForcePwd();
+      setStatus('ok', '口令已更新');
+      await loadAll();       // 改完立刻能写：重新拉一遍，按钮状态跟着刷新
+    } catch (e) {
+      showBanner(errBox, (e && e.message) ? e.message : String(e));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  box.appendChild(btn);
+
+  box.appendChild(el('p', {
+    cls: 'note',
+    text: '提示：口令不要用生日或姓名。忘了口令请联系管理员重置（重置后会再要求改密）。',
+  }));
+}
+
+/** 登录成功后若 must_change_password，直接弹改密层（不先进主界面再报错）。 */
+function afterLoginPwdCheck(body) {
+  if (body && body.must_change_password) {
+    openForcePwd();
+    return true;
+  }
+  return false;
+}
+
+/* =============================================================================
+ * 17. 账号管理（2026-11-29 卡 C2）
+ * -----------------------------------------------------------------------------
+ * 🔴 列表由服务端决定可见范围（授权组后代 + 组上授权账号 + 自己），前端不做过滤。
+ * 🔴 一次性口令只出现一次：拿到就渲染 + 提示现在保存。
+ * ========================================================================== */
+
+function renderUsers(body) {
+  const box = $('usrBox');
+  if (!box) return;
+  clear(box);
+  const users = arr(body, 'users');
+  if (!users.length) {
+    box.appendChild(el('div', { cls: 'empty', text: '没有可见账号（或你没有该组权限）。' }));
+    return;
+  }
+  const table = el('table', { cls: 'grid' });
+  const head = el('tr');
+  ['姓名', '登录名', '角色', '状态', '操作'].forEach(function (t) {
+    head.appendChild(el('th', { text: t }));
+  });
+  table.appendChild(head);
+  users.forEach(function (u) {
+    const tr = el('tr');
+    tr.appendChild(el('td', { text: u.name }));
+    tr.appendChild(el('td', { text: u.login }));
+    tr.appendChild(el('td', { text: u.role }));
+    tr.appendChild(el('td', {
+      text: (u.status === 'disabled' ? '已停用' : '正常') +
+            (u.must_change_password ? '（待改密）' : ''),
+    }));
+    const ops = el('td');
+    const toggle = el('button', {
+      type: 'button',
+      text: u.status === 'disabled' ? '启用' : '停用',
+    });
+    toggle.addEventListener('click', function () {
+      setUserStatus(u.object_id, u.status === 'disabled' ? 'active' : 'disabled');
+    });
+    const reset = el('button', { type: 'button', text: '重置口令' });
+    reset.addEventListener('click', function () { resetUser(u.object_id); });
+    ops.appendChild(toggle);
+    ops.appendChild(reset);
+    tr.appendChild(ops);
+    table.appendChild(tr);
+  });
+  box.appendChild(table);
+}
+
+async function loadUsers() {
+  const errBox = $('usrErr');
+  showBanner(errBox, null);
+  try {
+    const body = await apiGet('/api/users', withGroup({}));
+    renderUsers(body);
+    setFoldState('usrSum', arr(body, 'users').length + ' 个账号', 'ok');
+  } catch (e) {
+    showBanner(errBox, '账号列表加载失败：' + ((e && e.message) ? e.message : String(e)));
+    setFoldState('usrSum', '加载失败', 'error');
+  }
+}
+
+function showOneTimePassword(user) {
+  const box = $('usrBox');
+  if (!box || !user || !user.password) return;
+  box.appendChild(el('p', {
+    cls: 'banner error',
+    text: '🔴 ' + user.login + ' 的一次性口令：' + user.password + '（只显示这一次，请现在保存）',
+  }));
+}
+
+async function createUser() {
+  const errBox = $('usrErr');
+  showBanner(errBox, null);
+  const name = ($('usrName') && $('usrName').value || '').trim();
+  const login = ($('usrLogin') && $('usrLogin').value || '').trim();
+  if (!name || !login) {
+    showBanner(errBox, '姓名与登录名都要填。');
+    return;
+  }
+  try {
+    const body = await apiPost('/api/users', withGroup({}), {
+      name: name, login: login,
+      role: ($('usrRole') && $('usrRole').value) || 'teacher',
+    });
+    if ($('usrName')) $('usrName').value = '';
+    if ($('usrLogin')) $('usrLogin').value = '';
+    await loadUsers();
+    showOneTimePassword(body && body.user);
+  } catch (e) {
+    showBanner(errBox, '新建失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function setUserStatus(objectId, status) {
+  const errBox = $('usrErr');
+  showBanner(errBox, null);
+  try {
+    await apiPost('/api/users/status', withGroup({}), { object_id: objectId, status: status });
+    await loadUsers();
+  } catch (e) {
+    showBanner(errBox, '操作失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+async function resetUser(objectId) {
+  const errBox = $('usrErr');
+  showBanner(errBox, null);
+  try {
+    const body = await apiPost('/api/users/reset', withGroup({}), { object_id: objectId });
+    await loadUsers();
+    showOneTimePassword(body && body.user);
+  } catch (e) {
+    showBanner(errBox, '重置失败：' + ((e && e.message) ? e.message : String(e)));
+  }
+}
+
+function bindUsers() {
+  const details = $('usrDetails');
+  if (details) {
+    details.addEventListener('toggle', function () {
+      if (details.open && !details.dataset.loaded) {
+        details.dataset.loaded = '1';
+        loadUsers();
+      }
+    });
+  }
+  const btn = $('usrBtn');
+  if (btn) btn.addEventListener('click', createUser);
+}
+
+document.addEventListener('DOMContentLoaded', bindUsers);
+
+
+/* =============================================================================
+ * 18. 审批审计轨迹（2026-11-29 卡 D2）
+ * -----------------------------------------------------------------------------
+ * 后端 `GET /api/approvals/events?id=` 早就有了，但前端一直没铺 UI（代码注释写着
+ * 「本卡不铺 UI」）—— 结果是「审批流可审计」这件事只存在于接口里，评审看不到。
+ *
+ * 🔴 可见性由后端 `can_view_request` 决定（本人或档位严格高于提出人），
+ *    前端**不做过滤**：多做一层就是第二套判据，迟早和后端不一致。
+ * 🔴 全程 el()/textContent，禁止 innerHTML（detail 是外部 JSON）。
+ * ========================================================================== */
+
+const AUDIT_ACTION_CN = {
+  submit: '提交',
+  approve: '同意',
+  reject: '拒绝',
+  withdraw: '撤回',
+  apply: '落库生效',
+  fail: '处理失败',
+};
+
+function auditDetailText(detail) {
+  if (!detail || typeof detail !== 'object') return '';
+  const parts = [];
+  Object.keys(detail).forEach(function (k) {
+    const v = detail[k];
+    parts.push(k + '=' + (v === null || v === undefined ? '—' : String(v)));
+  });
+  return parts.join('，');
+}
+
+async function openAuditTrail(requestId) {
+  if (!requestId) return;
+  const refs = modalOverlay();
+  const box = refs.box;
+  box.appendChild(el('h3', { text: '审计轨迹' }));
+  box.appendChild(el('p', { cls: 'note', text: '请求 ' + requestId }));
+
+  const body = el('div');
+  body.appendChild(el('p', { cls: 'note', text: '加载中…' }));
+  box.appendChild(body);
+
+  const close = el('button', { attrs: { type: 'button' }, text: '关闭' });
+  close.addEventListener('click', function () { closeModal(refs.ov); });
+  box.appendChild(close);
+
+  try {
+    const res = await apiGet('/api/approvals/events', withGroup({ id: requestId }));
+    clear(body);
+    const events = arr(res, 'events');
+    if (!events.length) {
+      body.appendChild(el('p', { cls: 'note', text: '没有轨迹记录。' }));
+      return;
+    }
+    const ul = el('ul');
+    events.forEach(function (ev) {
+      const action = str(ev, 'action', '');
+      const when = str(ev, 'at', '');
+      const actor = str(ev, 'actor_id', '');
+      ul.appendChild(el('li', {
+        text: when + ' · ' + (AUDIT_ACTION_CN[action] || action || '（未知动作）') + ' · ' + actor,
+      }));
+      const detail = auditDetailText(ev && ev.detail);
+      if (detail) ul.appendChild(el('li', { cls: 'note', text: '　' + detail }));
+    });
+    body.appendChild(ul);
+  } catch (e) {
+    clear(body);
+    body.appendChild(el('p', {
+      cls: 'banner error',
+      text: '轨迹读取失败：' + ((e && e.message) ? e.message : String(e)),
+    }));
+  }
+}

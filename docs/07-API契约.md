@@ -231,8 +231,36 @@
 | 项 | 内容 |
 |---|---|
 | 请求 | `group`（可选） |
-| 响应 200 | `{"count": 23, "items":[{"a":{...},"b":{...},"date":"2026-09-23","slots":"0x0006","readable":[{"day":3,"period":1}]}]}` |
+| 响应 200 | `{"count": 3, "raw_count": 23, "window":{...}, "items":[{"a":{...},"b":{...},"date":"2026-09-23","slots":"0x0006","readable":[...]}]}`；带 `group` 时另附 `scope:"group"`、`group_id`，跨组条目另附 `scope_hint` |
 | 说明 | 🔴 **必须服务端聚合**：按「哪两条日程 × 哪天 × 哪几节」聚合，否则同班 40 名学生会把一处冲突刷成 40 条 |
+
+### 5.0 三个数字分别表示什么（2026-11-29 补，P1-3 v2）
+
+| 字段 | 含义 | 会不会因 `group` 变化 |
+|---|---|---|
+| `count` | **聚合后**的冲突组数（一拍即一个「要不要处理」的点） | 会 |
+| `raw_count` | 聚合前**原始条数**（同班 40 名学生 → 40 条）。与 B4 的 `remaining_before` 同源 | 会 |
+| `scope` | 口径标记：`"group"`。**不带 `group` 时不出现**（保持旧响应逐字不变） | — |
+| `group_id` | 实际生效的组（与 `scope` 同时出现） | — |
+| `items[].scope_hint` | 这条「不完全属于本组」的原因：`{"cross_group":true,"reason":"…"}`。**不带 `group` 时不出现** | — |
+
+**按组收窄的判据（v2，2026-11-29 返工）**：只保留「冲突的**对象侧**落在该组闭包内」的原始冲突。
+教师冲突单列保留（教师不挂 `object_edges`，只走 `group_roles`），且必须带 `scope_hint`。
+代表对象优先从组闭包里选 —— 否则年级大会那种冲突会抽到别班的「学生2-04」。
+
+🔴 **v1 为什么被退回**：v1 的判据是「冲突任一侧**日程**与该组有关」。年级大会的参与者就是 3 个班，
+对每个班都成立 → 切到任何班，数字与全校完全一样，条目里还混着别班学生。数字对、内容是错的。
+
+**演示库（`--demo`）三个典型输入的期望值**（谁改这条，先跑这三个）：
+
+| 输入 | `count` | `raw_count` | 说明 |
+|---|---|---|---|
+| 不带 `group` | **3** | **23** | 组织口径；响应只有 `count/raw_count/window/items`（外加 `activity_window`） |
+| `group=高一(1)班` | **2** | **12** | 本班学生被大会占（11 条）+ 教师04 跨班冲突（1 条，带 `scope_hint`） |
+| `group=高一(3)班` | **0** | **0** | 3 班不在年级大会参与者里，自身也没有撞车 —— **0 是正确值，不是 bug** |
+
+⚠️ 如果三个数字都等于组织口径，说明收窄逻辑失效（v1 的症状）；如果组内条目出现别班对象名，
+说明代表对象没优先从闭包里选。
 
 ✅ **已定（队长 2026-10-01）：数据给全**。`a` / `b` 结构相同，字段一律齐全：
 
@@ -633,6 +661,11 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 
 ## 14. 审批流接口的读取侧可见性（2026-11-15 新增，卡 rRK0Q5）
 
+> **前端入口（2026-11-29，卡 D2）**：每条请求卡片上加了「审计轨迹」按钮，
+> 点开弹层消费 `GET /api/approvals/events?id=`，按 submit/approve/apply… 中文渲染。
+> 🔴 可见性仍由后端 `can_view_request` 决定（本人或档位严格高于提出人），
+> 前端**不做任何过滤** —— 多做一层就是第二套判据，迟早和后端不一致。
+
 适用于 `GET /api/approvals`（列表）与 `GET /api/approvals/events?id=`（审计轨迹）。
 写路径（提交/批准/拒绝/撤回）的鉴权口径不变（自批 403 / approve 档以上 / 只批下级）。
 
@@ -665,7 +698,7 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 鉴权 | `@require_auth`；未登录 **401** |
 | 权限 | 仅 **own** 档可导入（`b_import_kernels.require_import_level`）。教师天花板是 `propose`，因此教师**永远 403**——导入是批量直接写库，允许 propose 走这条路等于给审批流开后门，⛔ 不得以「方便老师试用」放宽 |
 | 组织隔离 | `K.resolve_authorized_org` 定组与 org；跨组织 **403**（不是空集合） |
-| 编码 | 先 `utf-8-sig`，失败退 `gb18030`；仍失败 → **400** `{"error":"CSV 编码既不是 UTF-8 也不是 GB18030，无法解析"}`（扁平错误体；`.xlsx` 原件过不了这一步） |
+| 编码 | 先 `utf-8-sig`，失败退 `gb18030`；仍失败 → **400** `{"error":"CSV 编码既不是 UTF-8 也不是 GB18030，无法解析…"}`（扁平错误体）。<br>🔴 2026-11-29 起：请求体以 `PK\x03\x04`（zip 魔数）开头时**先按 .xlsx 拦下**，直接回「这看起来是 Excel 文件，请先『另存为 CSV』」——按编码去解 .xlsx 只会得到「编码不对」，用户改十次编码也不会对 |
 | 必填列 | 班级、教师、课程、星期、开始节次（缺任一 → 400，回显缺了哪几列） |
 | 可选列 | 持续节次、教室、生效起始、生效结束、周次 |
 | 未知列 | **400 并回显列名**（不静默忽略） |
@@ -673,7 +706,8 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 🔴 幂等（2026-11-29 起） | 批内重复行与「库中已存在完全相同日程」**一律跳过并计数**，不再 400。同一文件连导两次：第二次 `imported=0`、`skipped=N`，日程总数不变。跳过必须带 `line` 与原因（静默跳过与静默写入一样危险） |
 | dry_run 语义 | 缺省 **true**：只预检、库内 0 条新增（实现是库副本上跑完再丢）。写库必须显式 `false` |
 | 成功响应 | `200 {"ok":true,"dry_run":bool,"imported":N,"skipped":M,"truncated":bool,"total_rows":T,"errors":[],"skips":[{"line":N,"message":"..."}],"encoding":"utf-8-sig"\|"gb18030","next_hint":str\|null,"conflicts":{"count":N,"from":"YYYY-MM-DD","to":"YYYY-MM-DD","advisory"?}}` |
-| 行错误响应 | `400 {"ok":false,"dry_run":bool,"imported":0,"errors":[{"line":N,"message":"..."}],"encoding":"..."}` —— **任一行错就列全部错误行**，一条不漏；库内 0 条新增 |
+| 行错误响应 | `400 {"ok":false,"dry_run":bool,"imported":0,"errors":[{"line":N,"message":"..."}],"encoding":"...","errors_csv":"<CSV 全文>","errors_filename":"课表导入-错误行.csv"}` —— **任一行错就列全部错误行**，一条不漏；库内 0 条新增 |
+| 🔴 出错行回传（B1，2026-11-29） | `errors_csv` 列 = `原文件行号`、`错误说明`、**原表头各列**（原值不动），**只含出错行**，CRLF 换行（Excel 双击不乱行）。分批导入时前端传 `?line_offset=N`（本批第一行在原文件的起始行号−1），行号即回到原文件口径。**不落库、不进日志、不进 `import_events`** |
 | ⚠️ 冲突统计口径 | 统计区间超过 **62 天**自动截断，附 `conflicts.advisory`。学校导整学期时，`count` 是**截断过**的数，不能说成全学期 |
 | ⚠️ 前端须适配 | 400 有**两种形状**（编码错 `{"error":...}` / 行错 `{"ok":false,"errors":[...]}`），只用一种解析会丢行号 |
 | 落库路径 | `b_import_kernels.write_rows` → 领域层 `create_periodic`，与手工录入逐字段同路径（不走旁路写库） |
@@ -710,7 +744,8 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 幂等 | 同名（同父）已存在 → **跳过并计数**，不重复建、不报错。`teachers` 以 `登录名` 为键；同一人多组写多行（跳过计数 +1，但**授权补齐**） |
 | 上限 | 请求体 **1MB**（超限 **413**）；数据行 **2000**：超过时**先写前 2000 行**并返回 `truncated:true` + `next_hint`，**不是 400 拦死**（整学期 30 班 × 9 科 ≈ 1350 行已贴边）。前端按 1500 行切片推进 |
 | 成功响应 | `200 {"ok":true,"dry_run":bool,"type":"...","created":N,"skipped":M,"grants":G,"truncated":bool,"total_rows":T,"encoding":"...","errors":[],"warnings":[{line,message}],"credentials":[{login,password}],"next_hint":str|null}` |
-| 行错误响应 | `400 {"ok":false,...,"errors":[{"line":N,"message":"..."}]}` —— 任一行错就列**全部**错误行；库内 0 条新增 |
+| 行错误响应 | `400 {"ok":false,...,"errors":[{"line":N,"message":"..."}],"errors_csv":"<CSV 全文>","errors_filename":"students-错误行.csv"}` —— 任一行错就列**全部**错误行；库内 0 条新增 |
+| 🔴 出错行回传（B1，2026-11-29） | 同 §15：`errors_csv` = 「原文件行号、错误说明、原表头各列」，只含出错行，CRLF；`errors_filename` 前缀是 `type`（如 `students-错误行.csv`）。**不落库、不进日志、不进 `import_events`** |
 | 🔴 初始口令 | `teachers` 的初始口令由系统随机生成，**只在 `dry_run=false` 的响应里出现一次**，不入库明文、不写日志、不进预演结果（预演口令不会落库，给了会误导）。导入者须当场转告本人 |
 | 审计 | 每次真实写入记一条 `import_events`（谁导的 / 类型 / created / skipped / failed）。**不写 `event_log`**：那是试用采集表（`org_kind` 只认 trial/demo），混进去会污染章程第八条(六)的资格项数据。审计**只记数量**，不记姓名/班级名/登录名（R10.8） |
 | 表结构 | `objects` 新增 `resource_type`（ADD COLUMN，R7.3 允许）；`import_events` 为 CREATE TABLE。旧库靠 `b_import_common.ensure_import_tables` 的 PRAGMA 探测补列，连跑两次结果一致 |
@@ -774,6 +809,155 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 
 ---
 
+---
+
+## 18. GET /api/export/schedules（2026-11-29，卡 B3）
+
+> 全仓此前没有任何导出接口。学校拿到系统后第一件事是「打印出来贴墙上 / 发给年级」，
+> 没有导出等于交付缺一条腿。
+
+| 项 | 内容 |
+|---|---|
+| 路由 | `GET /api/export/schedules?group=<gid>&week=YYYY-MM-DD&object_id=<gid>&format=csv\|print` |
+| `week` | 任意一天（服务端归到该周周一）；缺省 = 当前窗口周一；格式错 → **400** |
+| `object_id` | 可选，必须是**班级**（`kind='group'`）；不属于本组织 → **404**（不泄露别处存在）；非 group → **400** |
+| `format` | `csv`（缺省）/ `print`；其它 → **400** |
+| 权限 | 读也走组授权：`view` 档即可导出自己可见的组；跨组织 / 未授权组 → **403**（不是空表） |
+| CSV 列 | `日期,星期,节次,班级,课程,教师,教室`（顺序固定）；`encoding:"utf-8-sig"`，前端 Blob 补 BOM |
+| 🔴 行粒度 | **一行 = 一个 (日期, 节次, 班级)**。理由：学校要「按班打印 / 按班筛选」，一行塞「1班/2班/3班」在 Excel 里既不能排序也不能透视 |
+| 导出判据 | ① 每个班导出的行数 = 该班本周课时数；② 年级大会（参与者 = 3 个班）在 3 个班的文件里**各出现 1 行**，`班级` 列只有一个班名；③ 教师 / 教室列在演示库上非空率 100% |
+| ⚠️ 为什么不是「与页面一致」 | 页面是**对象维度**的格子（一个格子里可以有多条），导出是**班级维度**的清单。两者结构天然不同，拿页面的行数当导出判据是错的 |
+| 聚合口径 | `build_occupancy(expand_groups=False)` + `schedules` + `schedule_participants` + `schedule_resources` + `decode_mask`。⛔ 不用 `/api/schedules` 的 `grid/titles`：那里没有班级/教师/教室，且 `titles` 去重时丢了 `schedule_id`（同名两门课会被合并） |
+| `format=print` | `200 {ok, week:{from,to}, days[], periods[], classes[{id,name,rows[]}], count}`；前端据此渲染 A4 一页一班，`@media print` 只留 `#printRoot`，**零外链**（不引字体/图片/@import，断网可打） |
+| 为什么 CSV 用 JSON 回 content | `http_api` 只有 `_send_json` 一条出口（R5.3），不为下载改分发层（同 §16 模板） |
+
+---
+
+## 19. 改密 / 强制改密 / 令牌（2026-11-29，卡 C1 + C3）
+
+### 19.1 POST /api/password
+
+| 项 | 内容 |
+|---|---|
+| 请求 | `{"old":"<当前口令>","new":"<新口令>"}` |
+| 响应 | `200 {"ok":true,"token":"<新令牌>","must_change_password":false}` |
+| 错误 | **400** 旧口令不正确 / 强度不合规（message 直接给人看）；**401** 未登录 |
+| 口令策略 | 长度 8–64；含「字母 / 数字 / 符号」中**至少两类**；不得等于旧口令、不得等于登录名。⚠️ 不强制大小写与符号——门槛过高会让老师写便利贴，实际更不安全 |
+| 副作用 | 清 `users.must_change_password`；C3 起同时 `token_version+1`（旧令牌立即失效） |
+
+### 19.2 未改密账号的写闸门（🔴 硬规则）
+
+> **未改密账号：`POST /api/ping`（仅埋点）与 `POST /api/password`（改密本身）允许；
+> 其余所有写接口一律 403，响应体带顶层 `code: "password_change_required"`。**
+
+| 项 | 内容 |
+|---|---|
+| 判定位置 | `auth.require_auth`（40+ handler 的唯一公共入口）。⛔ 不在各 handler 里加，逐个加必漏一个，漏的那个就是越权写入 |
+| 白名单形态 | **枚举**（`WRITE_WHITELIST_UNCHANGED_PASSWORD = {"/api/ping","/api/password"}`），没列到的一律拒绝。⛔ 不许改成排除法 |
+| 为什么放行 `/api/ping` | `event_log` 是试用采集表、不是业务数据；堵掉埋点会让试用期数据断流，而我们正需要它判断功能有没有人用 |
+| 为什么必须放行 `/api/password` | 否则「要求改密」与「改密接口被拦」死锁——这不是放宽，是让闸门可解 |
+| 读请求 | 一律放行（`GET/HEAD/OPTIONS`），未改密账号可以正常浏览 |
+| 前端配合 | `throwHttpError` 见到该 code 就弹改密层并标记 `pwdRequired`；`loadAll` 的两处 403 分支**在 `fallbackGroup403()` 之前**判断它，否则会被当成「组权限丢失」反复清组回退 |
+
+### 19.3 令牌有效期与吊销（C3）
+
+| 项 | 内容 |
+|---|---|
+| `exp` | 签发时写入，**7 天**（2026-11-29 暂定，待与队友复核）。无 `exp` 的旧令牌按 `iat + 7d` 折算 |
+| 吊销 | `users.token_version` 自增；`resolve_context` 比对令牌里的 `ver`。改密 / 管理员重置 / 停用都会 +1 |
+| 退出 | `POST /api/logout` → `token_version+1`，当前设备之外的同账号令牌也一并失效（本地单进程架构只能做到「全端下线」） |
+| ⚠️ 已知边界 | 令牌里的 `role` / `object_id` 是签发时快照：**改档、换组后需重新登录**才生效 |
+
+---
+
+## 20. 账号管理（2026-11-29，卡 C2）
+
+> 此前有 `users.status` 字段与读侧拦截，但**没有任何写侧代码与界面**：
+> 停用能力从未实现过（全仓只有 `SELECT status`，没有 `UPDATE ... status`）。
+
+| 路由 | 用途 |
+|---|---|
+| `GET /api/users?group=<gid>` | 列出**我可见的**账号 |
+| `POST /api/users` | 新建可登录账号（`name` / `login` / `role` / `group_id?`） |
+| `POST /api/users/status` | 停用 / 启用（`object_id` + `status: active\|disabled`） |
+| `POST /api/users/reset` | 重置为一次性口令 |
+
+### 20.1 🔴 可见集合（安全口径，定下不再动）
+
+```
+可见 user =（我有授权的那些组的 descendants 中 kind='user'）∪ {我自己}
+```
+
+| 为什么 | 说明 |
+|---|---|
+| 不用 `WHERE org_id = ?` | 那会把全校名单列给年级组长：**不报错、不 403，纯静默越权** |
+| 必须并上「自己」 | 有的账号不挂在任何组下，只取闭包会把自己也漏掉，用户以为「我的账号没了」 |
+| 判据 | `t01` 只见本班学生 + 自己；`admin` 见全组织；跨组织 → 403；去掉「自己」必须有用例变红 |
+
+### 20.2 其它口径
+
+| 项 | 内容 |
+|---|---|
+| 权限 | 四个接口都要**该组 own 档**（教师天花板 propose → 403） |
+| 一次性口令 | 随机生成，**只在响应里出现一次**，不落库、不进日志；`must_change_password=1` |
+| 停用 | `status='disabled'` 且 `token_version+1` —— 否则旧令牌还能继续写 |
+| 重置 | 新口令 + `must_change_password=1` + `token_version+1` |
+| 重复登录名 | 409（不覆盖既有账号） |
+| 不含字段 | 响应**永远不含** `password_hash` |
+
+---
+
+## 21. 审批扩展：改节次（2026-11-29，卡 D1a）
+
+> 此前 `apply_change` 只认「`scope=permanent` + `op=update` + 只改 `valid_from`」，
+> 其余组合直接 `ValueError`。审批流因此只能办一件事：改起始日。
+> 本节记录**第一类**扩展（改节次）；换教师 / 取消某次仍**未实现**。
+
+### 21.1 三类变更的落库组合（当前进度）
+
+| 变更 | scope | op | `payload.after` | 状态 |
+|---|---|---|---|---|
+| 改起始日 | `permanent` | `update` | `{"valid_from":"YYYY-MM-DD"}` | ✅ 已有 |
+| **改节次** | `permanent` | `update` | `{"slot_bitmap":"0x10000"}` | ✅ 本节（D1a） |
+| **换教师** | `permanent` | `update` | `{"teacher_id":"obj_x"}` | ✅ 本节（D1b） |
+| **取消某次** | `once` | `delete` | `{"date":"YYYY-MM-DD"}` | ✅ 本节（D1c） |
+
+### 21.1b 换教师的口径（D1b）
+
+| 项 | 内容 |
+|---|---|
+| 两层硬校验 | ① 新教师必须是**本组织的 user 对象**（外校 object_id → **400**「不能把课排给外校老师」）；② 新教师必须在**该日程所属组的范围内**，否则 **400**「该教师不在本组，请先在该组授权」 |
+| 🔴 「组的范围」怎么算 | 闭包 **∪ 组上已有 `group_roles` 的账号**。教师不挂 `object_edges`（P0-1 铁律，只走授权），**只按闭包判会让换教师永远 400**，把一个合法操作变成不可用。口径与 C2 的可见集合同源，见 `docs/06 §9` |
+| ⛔ 不叠档位判据 | 不用「新教师在该组 ≥propose」这类条件——档位已经用在「谁能批这条请求」上，再叠一层会误伤同组织跨年级任课的正常情况 |
+| 为什么**不用**档位 | 同上（队长 2026-11-29 裁定） |
+| 批准侧 | 同一校验**再查一次**（提交后组织/授权可能变动），再跑 `hard_violations`：冲突方按**新教师**的占用算 |
+| 落库 | 删该日程 `role='teacher'` 的行 + 插新教师一行；**不 commit**（审批事务原子性）；⛔ 不走 `schedules._write_links`（那个是整组重写语义） |
+| 判据 | 批准后 `role='teacher'` **恰好一条**且是新教师；新教师同时段有课 → 409 零写入；自批 403 |
+
+### 21.1c 取消某次的口径（D1c）
+
+| 项 | 内容 |
+|---|---|
+| 组合 | `scope=once` + `op=delete` + `after.date`（YYYY-MM-DD）；不是「改节次的那种 delete」 |
+| 校验（批准时） | ① 日期在该日程有效期内；② 当天确实有课（expand_periodic 该日非空，已扣除放假/调休/既有例外）；③ 当天没有已生效的临时调整（有 → 409「请先撤销后再提议」） |
+| 为什么**不**跑 `hard_violations` | 取消只**减少**占用，不可能制造新冲突。跑一遍纯属浪费（且会给老师一个看不懂的 409） |
+| 落库 | `schedule_exceptions(scope='schedule', mode='cancel')`，走 `b9_kernels.create(commit=False)` |
+| 🔴 原子性 | `b9_kernels.create` 原来**无条件 commit**，会让例外先落库、后续失败回滚不掉（409 变成半写入）。现加 `commit: bool = True`，审批只传 `False`；`api_exceptions` 的既有行为不变 |
+| 竞态 | 不做「before 比对」——重复提交由「当天已有例外」这条校验挡住（两次提交都批会堆两条 cancel） |
+| 自批 | 仍然 403 |
+
+### 21.2 改节次的口径
+
+| 项 | 内容 |
+|---|---|
+| `after` 的键 | **必须且只能有一个**（`valid_from` 或 `slot_bitmap`）。混填 → **400**（混填无法定义语义） |
+| `slot_bitmap` | 十六进制字符串，可带 `0x`；最多 7×16=112 位；**不能为 0**（空掩码等于「把课删了」，那不是改节次） |
+| 提交 | 只登记 + 抓 before 快照（含 `slot_bitmap`），**零业务写入** |
+| 批准 | 按 `after` 重新展开 → `build_occupancy`（剔除目标）→ `hard_violations`；撞车 → **409 零写入**，请求回 `pending` |
+| 竞态 | 按**变更种类**比对：改节次比 `slot_bitmap`、改期比 `valid_from`（拿错列会把「没被改动」判成「被改动」） |
+| 自批 | 仍然 **403**（口径不因扩展而放松） |
+| 落库 | `UPDATE schedule_periodic SET slot_bitmap = ?`；**不 commit**，由 approve handler 同一事务提交 |
+
 ## 变更记录
 
 | 日期 | 变更 | 谁改的 |
@@ -788,3 +972,12 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-29 | **新增 §16 对象与名单导入 + 导入模板**（卡 P0-1 / P0-4）：`POST /api/import/objects?type=` 一条路由四种类型（classes/teachers/students/resources），`GET /api/import/template?type=` 出带取值说明的模板；含「不自动建上级」「同名跳过并计数」「超 2000 行截断而非 400」「初始口令只在响应出现一次」「审计写 import_events 不写 event_log」五条硬口径。纯追加，§15 及更早小节未改；同批给 doctor 白名单补登记两条路由 | 队长（AI 辅助） |
 | 2026-11-29 | **§15 两处语义变更**（卡 P0-2 / P0-3）：①行级重复（批内 + 库中已存在）由 **400 改为跳过并计数**（新增 `skipped` / `skips[]`），否则「同一份文件导第二次」必然失败；②数据行超 2000 由 **400 改为先写前 2000 行** + `truncated` / `total_rows` / `next_hint`，前端按 1500 行/批切片。响应只增字段，不改既有字段语义 | 队长（AI 辅助） |
 | 2026-11-29 | **新增 §17 学期 / 作息 / 日历**（卡 P1-1）：`GET|POST /api/terms`、`GET|POST /api/period-slots`、`GET|POST|DELETE /api/calendar/days`。要点：同名学期 409 不覆盖（领域层 `create_term` 是 INSERT OR REPLACE）；作息走 `/api/period-slots` 而非 `/api/slots`（后者已是「查空位」）；调休写 `schedule_exceptions(as_of)` 而非 `calendar_exceptions(makeup)`（后者已无效果）；同日放假与调休互斥 409。纯追加，§1–§16 未改 | 队长（AI 辅助） |
+| 2026-11-29 | **§5 按组收窄返工（v2）**（卡 P1-3 返工）：v1 的判据「冲突任一侧日程与该组有关」在年级大会场景失效（参与者是 3 个班 → 每个班都看到全校数字）。v2 改为「冲突**对象侧**落在组闭包内」，教师冲突单列保留并附 `scope_hint`，代表对象优先从闭包选。新增 §5.0 口径表 + 演示库三个典型输入的期望值（3/23、2/12、0/0）。不带 `group` 时响应键与数值均不变 | 队长（AI 辅助） |
+| 2026-11-29 | **§15 / §16 增加 `errors_csv`**（卡 B1）：400 行错误响应额外回传「出错行原样 CSV」（原文件行号 + 错误说明 + 原各列，CRLF，只含出错行），支持 `?line_offset=N` 把批内行号换算成原文件行号；前端两条导入路径都加了「下载错误行」按钮，改完存回去即可重导。成功路径不带该字段。纯追加，既有字段未改 | 队长（AI 辅助） |
+| 2026-11-29 | **新增 §18 课表导出与打印**（卡 B3）：`GET /api/export/schedules`（format=csv\|print），一行 = (日期, 节次, 班级)，年级大会在每个班各一行；聚合走 `build_occupancy(expand_groups=False)` + 源表，不用 grid/titles；打印视图 A4 一页一班、零外链。纯追加 | 队长（AI 辅助） |
+| 2026-11-29 | **新增 §19 改密 / 强制改密 / 令牌**（卡 C1 + C3）：`POST /api/password`；未改密账号写接口一律 403（顶层 `code=password_change_required`），**白名单枚举 `{/api/ping, /api/password}`**——放行埋点是为了试用数据不断流，放行改密接口是为了不死锁；令牌 `exp=7d` + `users.token_version` 吊销。纯追加 | 队长（AI 辅助） |
+| 2026-11-29 | **新增 §20 账号管理**（卡 C2）：`GET/POST /api/users`、`/status`、`/reset`；可见集合 = 授权组 user 后代 ∪ {自己}（不用 org_id 过滤，否则年级组长能列全校）；停用/重置同时 `token_version+1` 令旧令牌失效；一次性口令只出现一次。纯追加 | 队长（AI 辅助） |
+| 2026-11-29 | **新增 §21 审批扩展（改节次）**（卡 D1a）：`payload.after` 按**键**分派变更种类（`valid_from` / `slot_bitmap`，必须恰好一个）；批准仍重跑 `hard_violations`，撞车 409 零写入；竞态比对按种类取列。换教师 / 取消某次**未实现**，表里明确标注 | 队长（AI 辅助） |
+| 2026-11-29 | **§21 追加换教师**（卡 D1b）：`after.teacher_id`；两层硬校验（本组织 + 组范围，组范围 = 闭包 ∪ 组上授权账号）；批准侧复查 + 按新教师算冲突；落库替换 teacher 一行且不 commit。⛔ 明确不叠档位判据 | 队长（AI 辅助） |
+| 2026-11-29 | **§21 追加取消某次**（卡 D1c）：`once+delete+date`；只校验「有效期 / 当天有课 / 无既有例外」，不跑硬约束（取消只减占用）；`b9_kernels.create` 增 `commit=False` 保证审批事务原子性（原实现无条件 commit，例外会残留） | 队长（AI 辅助） |
+| 2026-11-29 | **§14 补前端入口**（卡 D2）：审批卡片加「审计轨迹」弹层，消费既有 `GET /api/approvals/events`；不新增接口、不改后端；可见性仍由 `can_view_request` 决定，前端不过滤 | 队长（AI 辅助） |

@@ -262,7 +262,7 @@ def side_payload(conn, schedule_id: str, object_id: str, cdate: date, slots) -> 
     }
 
 
-def aggregate_conflicts(conn, conflicts) -> tuple[list[dict], int]:
+def aggregate_conflicts(conn, conflicts, *, prefer: set[str] | None = None) -> tuple[list[dict], int]:
     """原始冲突列表 → (items, raw_count)。
 
     聚合键 = (schedule_a, schedule_b, date, mask) —— 即「同一个日程对、
@@ -271,6 +271,10 @@ def aggregate_conflicts(conn, conflicts) -> tuple[list[dict], int]:
     领域层会吐出 11 条，但用户看到的是**一个**冲突点。不聚合会刷屏，
     且与契约 §5「必须服务端聚合」和 test_contract.py:321-334 的
     「(日程对, date, slots) 三元组不得重复」断言冲突。
+
+    `prefer`（P1-3 v2）：代表对象优先从这个集合里选。按组查看时必须传组闭包，
+    否则全年级大会那种冲突的代表会抽到别班的「学生2-04」，用户看到的第一行
+    就是别人的班 —— 数字对、内容是错的。
 
     返回的 items 已按 (date, mask, schedule_a, schedule_b) **全序排序**，
     保证同一请求两次调用逐字一致（object_id 是 uuid4，
@@ -283,12 +287,16 @@ def aggregate_conflicts(conn, conflicts) -> tuple[list[dict], int]:
         key = (c.schedule_a, c.schedule_b, c.date, c.mask)
         buckets.setdefault(key, []).append(c)
 
+    prefer = prefer or set()
     items: list[dict] = []
     for key in sorted(buckets, key=lambda k: (k[2], k[3], k[0], k[1])):
         group = buckets[key]
-        # 代表对象全序选取：role → object_id，取字典序第一个。
+        # 代表对象全序选取：先看是否属于 prefer（0/1），再按 role → object_id。
         # 🔴 不能写 min(level) 之类；role 的固定优先级见 ROLE_ORDER。
-        rep = sorted(group, key=lambda c: (ROLE_ORDER.get(c.role, 99), c.object_id))[0]
+        rep = sorted(
+            group,
+            key=lambda c: (0 if c.object_id in prefer else 1, ROLE_ORDER.get(c.role, 99), c.object_id),
+        )[0]
         schedule_a, schedule_b, cdate, mask = key
         slots = decode_mask(mask)
         items.append({
@@ -308,11 +316,99 @@ def aggregate_conflicts(conn, conflicts) -> tuple[list[dict], int]:
 ROLE_ORDER = {"teacher": 0, "target": 1, "participant": 2, "resource": 3}
 
 
-def conflict_payload(conn: sqlite3.Connection, org_id: str, cfg) -> dict:
+def _group_context(conn: sqlite3.Connection, org_id: str, group_id: str):
+    """该组的闭包 + 「日程 → 涉及对象」索引（P1-3 v2）。
+
+    闭包 = object_edges(ancestor=group) 的全部 descendants，含 depth=0 自反边
+    （所以组自身也在里面）。索引用于两件事：判断一条日程是否「牵涉本组」、
+    以及给冲突条目生成 `scope_hint`。
+    """
+    closure = {
+        r["descendant_id"]
+        for r in conn.execute(
+            "SELECT descendant_id FROM object_edges WHERE ancestor_id = ?", (group_id,)
+        ).fetchall()
+    }
+    closure.add(group_id)
+
+    sched_objs: dict[str, set[str]] = {}
+    # 🔴 只收「非教师」参与者（target/participant + 资源）。教师永远不在组闭包里，
+    # 若把他们算进「该日程涉及哪些对象」，每条有老师的课都会被判成「跨组活动」，
+    # scope_hint 就变成了噪声。教师冲突由 `_keep_for_group` 单独判定。
+    for r in conn.execute(
+        "SELECT sp.schedule_id AS sid, sp.object_id AS oid FROM schedule_participants sp"
+        " JOIN schedules s ON s.id = sp.schedule_id"
+        " WHERE s.org_id = ? AND sp.role != 'teacher'",
+        (org_id,),
+    ).fetchall():
+        sched_objs.setdefault(r["sid"], set()).add(r["oid"])
+    for r in conn.execute(
+        "SELECT sr.schedule_id AS sid, sr.resource_id AS oid FROM schedule_resources sr"
+        " JOIN schedules s ON s.id = sr.schedule_id WHERE s.org_id = ?",
+        (org_id,),
+    ).fetchall():
+        sched_objs.setdefault(r["sid"], set()).add(r["oid"])
+    return closure, sched_objs
+
+
+def _keep_for_group(conflict, closure: set[str], sched_objs: dict[str, set[str]]) -> bool:
+    """这条**原始**冲突该不该出现在这个组的清单里（P1-3 v2 的判据）。
+
+    🔴 判据是「冲突的**对象侧**落在组闭包内」，不是「任一侧日程与该组有关」。
+    两者差别有实测后果：全年级大会的参与者就是 3 个班，按日程判定时对每个班
+    都成立 → 1 班看到的数字与全校一模一样（23/3），条目里还混着别班学生。
+    按对象判定则只有「本班学生/本班教室/本班本身被占」的条目算数。
+
+    ✅ 教师冲突单列保留：教师挂在 object_edges 之外（只走 group_roles，
+    见 P0-1 的第 3 条铁律），他的 object_id 永远不在闭包里。若直接按闭包过滤，
+    「本班老师被外班占用」会整条消失 —— 那是本班最该知道的事。
+    判定方式：该教师出现在任一条牵涉本组的日程里（role='teacher'）。
+    """
+    if conflict.object_id in closure:
+        return True
+    if conflict.role == "teacher":
+        for sid in (conflict.schedule_a, conflict.schedule_b):
+            if sched_objs.get(sid, set()) & closure:
+                return True
+    return False
+
+
+def _scope_hint(item: dict, closure: set[str], sched_objs: dict[str, set[str]]) -> dict | None:
+    """条目级提示：为什么这条「不完全属于本组」（P1-3 v2，契约 §5）。
+
+    要求是「不许默默保留」：跨组的条目留着，但必须写明原因，否则老师会以为
+    「我们班怎么跟 2 班一起上课」而查不到解释。
+    """
+    if item["object_id"] not in closure:
+        return {
+            "cross_group": True,
+            "reason": "教师冲突：该教师跨组任课，本组的上课时间也受影响",
+        }
+    a = item["a"]["schedule_id"]
+    b = item["b"]["schedule_id"]
+    outside = (sched_objs.get(a, set()) | sched_objs.get(b, set())) - closure
+    if outside:
+        return {
+            "cross_group": True,
+            "reason": "跨组活动：本条来自含其他组对象的日程（如年级大会）",
+        }
+    return None
+
+
+def conflict_payload(
+    conn: sqlite3.Connection, org_id: str, cfg, group_id: str | None = None
+) -> dict:
     """/api/conflicts 的完整响应体（聚合口径的唯一入口）。
 
     count     = 聚合后组数（演示库 3）
     raw_count = 原始条数（演示库 23）
+
+    P1-3 v2（2026-11-29 返工）：`group_id` 给定时
+      ① 只保留「冲突对象落在该组闭包内」的原始冲突；
+      ② 教师冲突单列保留（教师不挂 object_edges，见 `_keep_for_group`）；
+      ③ 代表对象优先从闭包里选（否则会抽到别班学生）；
+      ④ 跨组条目附 `scope_hint`，不默默保留。
+    不传 group_id → 与改动前逐字一致（组织口径），既有调用与测试不受影响。
 
     P0-3：存在静默跳过数据（孤儿行 / 无 term 日期 / 不落槽位活动）时，
     额外附 warnings 数组（加字段属契约 §12.3 非破坏性变更；干净数据不附，
@@ -321,13 +417,29 @@ def conflict_payload(conn: sqlite3.Connection, org_id: str, cfg) -> dict:
     date_from, date_to = resolve_window(cfg)
     slot_cfg = load_slot_config(conn, org_id)
     report = scan(conn, org_id, date_from, date_to, cfg=slot_cfg)
-    items, raw_count = aggregate_conflicts(conn, report.conflicts)
+    conflicts = report.conflicts
+    closure: set[str] = set()
+    sched_objs: dict[str, set[str]] = {}
+    if group_id:
+        closure, sched_objs = _group_context(conn, org_id, group_id)
+        conflicts = [c for c in conflicts if _keep_for_group(c, closure, sched_objs)]
+    items, raw_count = aggregate_conflicts(conn, conflicts, prefer=closure or None)
+    if group_id:
+        for item in items:
+            hint = _scope_hint(item, closure, sched_objs)
+            if hint is not None:
+                item["scope_hint"] = hint
     payload = {
         "count": len(items),
         "raw_count": raw_count,
         "window": window_payload(cfg),
         "items": items,
     }
+    if group_id:
+        # 只在**收窄口径**下附标记：不传 group 的响应必须与改动前逐字一致
+        # （test_server_api.test_payload_shape 冻结了那四个键，不能顺手改契约）。
+        payload["scope"] = "group"
+        payload["group_id"] = group_id
     if report.issues:
         payload["warnings"] = [iss.to_payload() for iss in report.issues]
     return payload

@@ -194,9 +194,14 @@ def login(method: str, path: str, query: dict, body: bytes, headers: dict, conte
             login=user["login"],
             role=user["role"],
             object_id=user["object_id"],
+            token_version=user.get("token_version") or 0,
         )
+        expires_at = int(time.time()) + auth.TOKEN_TTL_SECONDS
         # default_group_id（勘误3）
         default_gid = authz.default_group_id(conn, user["id"])
+        # C1：是否必须先改初始密码。**只放顶层**——`user` 的键集被
+        # tests/test_server_auth.py 严格断言为 {id, login, global_role}，不能塞进去。
+        must_change = bool(user.get("must_change_password") or 0)
     finally:
         conn.close()
 
@@ -208,6 +213,9 @@ def login(method: str, path: str, query: dict, body: bytes, headers: dict, conte
             "global_role": user["role"],  # users.role → 契约 global_role
         },
         "default_group_id": default_gid,
+        "must_change_password": must_change,
+        # C3：前端以服务端有效期为准（不再用本地 24h 猜），7 天即 7 天
+        "expires_at": expires_at,
     }
 
 

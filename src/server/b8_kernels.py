@@ -49,9 +49,51 @@ from .http_api import ApiError
 # 契约常量（docs/06 §4）
 # ---------------------------------------------------------------------------
 
-#: 本卡支持的落库组合（唯一一条写路径）。其余组合由 apply_change 抛 ValueError。
-_SUPPORTED_OP = "update"
+#: 支持的落库组合（2026-11-29 起从一条扩到两类，逐类单独提交）。
+#: 组合 → after 的**唯一键**；apply_change / validate_apply 都按这个键分派。
 _SUPPORTED_TARGET_TYPE = "schedule"
+_SUPPORTED_OP = "update"
+SUPPORTED_AFTER_KEYS = ("valid_from", "slot_bitmap", "teacher_id")
+
+#: 「取消某次」是另一条组合：scope=once + op=delete + after.date
+SUPPORTED_CANCEL_KIND = "cancel_once"
+
+
+def change_kind(scope: str, op: str, after: dict) -> str | None:
+    """(scope, op, after) → 变更种类；不支持的组合返回 None（由调用方报 400/ValueError）。
+
+    为什么按 after 的键分派、而不是新增 op 值：`change_requests.op` 有 CHECK 约束
+    （create/update/delete），加新值就要改表；而「改什么」本来就写在 after 里。
+    键集合必须**恰好等于**某一个受支持键，不允许混填（混填无法定义语义）。
+    """
+    keys = set(after) if isinstance(after, dict) else set()
+    if len(keys) != 1:
+        return None
+    key = next(iter(keys))
+    if scope == "permanent" and op == "update" and key in SUPPORTED_AFTER_KEYS:
+        return key
+    # 取消某次：一次性、删（落 schedule_exceptions 的 cancel）
+    if scope == "once" and op == "delete" and key == "date":
+        return "cancel_once"
+    return None
+
+
+def parse_week_mask(raw) -> str:
+    """校验并规范化「一周节次掩码」：十六进制字符串（可带 0x），最多 7×16 位。"""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ApiError(400, "缺少 payload.after.slot_bitmap（一周节次掩码，十六进制）")
+    text = raw.strip()
+    if text.lower().startswith("0x"):
+        text = text[2:]
+    try:
+        mask = int(text, 16)
+    except ValueError as exc:
+        raise ApiError(400, f"slot_bitmap {raw!r} 不是十六进制字符串") from exc
+    if mask < 0 or mask >> 112:
+        raise ApiError(400, "slot_bitmap 超出范围（一周最多 7×16=112 位）")
+    if mask == 0:
+        raise ApiError(400, "slot_bitmap 不能为空：至少要有一节")
+    return format(mask, "x")
 
 #: 请求终态（不可再变更）。
 _TERMINAL_STATUSES = ("rejected", "withdrawn", "applied")
@@ -248,6 +290,17 @@ def capture_before(conn: sqlite3.Connection, target_row: sqlite3.Row) -> dict:
     return {
         "valid_from": target_row["valid_from"],
         "valid_to": target_row["valid_to"],
+        # 改节次要用它做「竞态覆盖」比对与审批页 diff
+        "slot_bitmap": target_row["slot_bitmap"],
+        # 换教师：记下当时在任的老师（视图里没有这一列，单独查）
+        "teacher_ids": sorted(
+            r["object_id"]
+            for r in conn.execute(
+                "SELECT object_id FROM schedule_participants"
+                " WHERE schedule_id = ? AND role = 'teacher'",
+                (target_row["id"],),
+            ).fetchall()
+        ),
     }
 
 
@@ -256,14 +309,72 @@ def capture_before(conn: sqlite3.Connection, target_row: sqlite3.Row) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def current_change_field(conn: sqlite3.Connection, target_row, kind: str):
+    """竞态比对时「当前值」取哪一列（按变更种类）。
+
+    必须在同一处定义：拿错列会把「没被改动」判成「被改动」，
+    表现为「同一条请求永远批不了」。
+    """
+    if kind == "teacher_id":
+        return sorted(
+            r["object_id"]
+            for r in conn.execute(
+                "SELECT object_id FROM schedule_participants"
+                " WHERE schedule_id = ? AND role = 'teacher'",
+                (target_row["id"],),
+            ).fetchall()
+        )
+    return target_row[kind]
+
+
+def teacher_in_schedule_groups(
+    conn: sqlite3.Connection, org_id: str, target_id: str, teacher_object_id: str
+) -> bool:
+    """新教师是否「在这条日程所属组的范围内」。
+
+    判据 = ① 教师落在该日程某个目标组的 descendants 里；或
+          ② 教师在该组上有 group_roles 授权。
+    🔴 为什么必须有 ②：教师**不挂 object_edges**（P0-1 铁律，只走 group_roles），
+       只按闭包判会让「换教师」永远 400 —— 一个合法操作变成不可用。
+       （这条与 C2 的可见集合同一处理，docs/06 §9 统一记录。）
+    """
+    groups = [
+        r["object_id"]
+        for r in conn.execute(
+            "SELECT object_id FROM schedule_participants"
+            " WHERE schedule_id = ? AND role = 'target'",
+            (target_id,),
+        ).fetchall()
+    ]
+    if not groups:
+        return False
+    placeholders = ",".join("?" * len(groups))
+    hit = conn.execute(
+        f"SELECT 1 FROM object_edges WHERE ancestor_id IN ({placeholders})"
+        f"  AND descendant_id = ? LIMIT 1",
+        (*groups, teacher_object_id),
+    ).fetchone()
+    if hit is not None:
+        return True
+    hit = conn.execute(
+        f"SELECT 1 FROM group_roles gr JOIN users u ON u.id = gr.user_id"
+        f" WHERE gr.group_id IN ({placeholders}) AND u.object_id = ? LIMIT 1",
+        (*groups, teacher_object_id),
+    ).fetchone()
+    return hit is not None
+
+
 def validate_apply(
     conn: sqlite3.Connection,
     org_id: str,
     target_row: sqlite3.Row,
-    new_valid_from: str,
+    after,
     cfg,
 ) -> list[str]:
-    """把目标日程按 after.valid_from 重新展开，与「其余日程的当前占用」跑硬约束。
+    """把目标日程按 after **重新展开**，与「其余日程的当前占用」跑硬约束。
+
+    `after` 可以是 dict（`{"valid_from": ...}` / `{"slot_bitmap": ...}`），
+    也可以是裸字符串（旧的 valid_from 调用方式，保持兼容）。
 
     返回违规说明列表（空 = 无硬冲突）。纯读 + 内存算，不碰任何 DB 写。
 
@@ -271,15 +382,30 @@ def validate_apply(
       expand_periodic（新展开，叠加 B9 例外）→ build_occupancy（剔除目标本身）
       → m2.build_context → hard_violations。
     """
+    if not isinstance(after, dict):
+        after = {"valid_from": after}
+    kind = change_kind("permanent", "update", after)
+    if kind is None:
+        raise ValueError(f"不支持的变更组合：after 键 {sorted(after)}")
+    _validate_ceremony = None  # 占位：保持下面分支结构清晰
+
+    new_valid_from = (
+        after["valid_from"] if kind == "valid_from" else target_row["valid_from"]
+    )
+    new_mask = (
+        hex_to_mask(after["slot_bitmap"]) if kind == "slot_bitmap"
+        else hex_to_mask(target_row["slot_bitmap"])
+    )
+    # 换教师：参与人变了，但「占哪些节」没变 —— 展开照旧，冲突方是新教师自己的课。
     d_from = date.fromisoformat(new_valid_from)
     d_to = date.fromisoformat(target_row["valid_to"])
     terms = load_terms(conn, org_id)
     exceptions = load_exceptions(conn, org_id)
 
-    # 目标日程按 after.valid_from 的新展开（week_parity/slot_bitmap 不变）。
+    # 目标日程按 after 的新展开（另一维度保持不变）。
     new_days = expand_periodic(
         target_row["week_parity"],
-        hex_to_mask(target_row["slot_bitmap"]),
+        new_mask,
         new_valid_from,
         target_row["valid_to"],
         cfg,
@@ -300,6 +426,17 @@ def validate_apply(
     ctx = build_context(conn, org_id, entries, cfg=cfg)
 
     people, resources = related_objects(conn, target_row["id"])
+    if kind == "teacher_id":
+        # 换教师后，冲突要按**新教师**的占用算：把旧教师从参与人里去掉、加上新教师。
+        old_teachers = {
+            r["object_id"]
+            for r in conn.execute(
+                "SELECT object_id FROM schedule_participants"
+                " WHERE schedule_id = ? AND role = 'teacher'",
+                (target_row["id"],),
+            ).fetchall()
+        }
+        people = [p for p in people if p not in old_teachers] + [after["teacher_id"]]
     involved = list(dict.fromkeys(people + resources))
 
     problems: list[str] = []
@@ -313,6 +450,46 @@ def validate_apply(
 # ---------------------------------------------------------------------------
 
 
+def validate_cancel_once(
+    conn: sqlite3.Connection, org_id: str, target_row: sqlite3.Row, iso: str, cfg
+) -> list[str]:
+    """校验「取消某次」：日期在有效期内、当天确实有课、当天没有已生效的例外。
+
+    取消只**减少**占用，不可能制造新冲突 —— 所以不跑 hard_violations。
+    返回人话错误列表（空 = 通过）。
+    """
+    problems: list[str] = []
+    if not (target_row["valid_from"] <= iso <= target_row["valid_to"]):
+        problems.append(
+            f"{iso} 不在该日程的有效期内（{target_row['valid_from']} ~ {target_row['valid_to']}）"
+        )
+        return problems
+
+    from . import b9_kernels as B9
+
+    existing = B9.find_active(conn, org_id, target_row["id"], iso)
+    if existing is not None:
+        problems.append(f"{iso} 已经有一条临时调整（{existing['mode']}），请先撤销后再提议")
+        return problems
+
+    terms = load_terms(conn, org_id)
+    exceptions = load_exceptions(conn, org_id)
+    days = expand_periodic(
+        target_row["week_parity"],
+        hex_to_mask(target_row["slot_bitmap"]),
+        target_row["valid_from"],
+        target_row["valid_to"],
+        cfg,
+        terms,
+        date.fromisoformat(iso),
+        date.fromisoformat(iso),
+        exceptions,
+    )
+    if not days:
+        problems.append(f"{iso} 这天本来就没有这门课（可能被放假/调休/既有例外取消了）")
+    return problems
+
+
 def apply_change(conn: sqlite3.Connection, req: sqlite3.Row) -> dict:
     """落库：仅当 target_type='schedule' + op='update' 时改 valid_from 一列。
 
@@ -320,13 +497,16 @@ def apply_change(conn: sqlite3.Connection, req: sqlite3.Row) -> dict:
     （供 change_events.detail_json 审计）。**不 commit**——由 approve handler
     在同一事务里 commit，保证「校验→落库→转 applied→记事件」原子。
     """
-    if req["target_type"] != _SUPPORTED_TARGET_TYPE or req["op"] != _SUPPORTED_OP:
+    if req["target_type"] != _SUPPORTED_TARGET_TYPE or req["op"] not in ("update", "delete"):
         raise ValueError(
-            f"apply_change 只支持 target_type='schedule'+op='update'，"
+            f"apply_change 只支持 target_type='schedule' + op∈{{update,delete}}，"
             f"收到 target_type={req['target_type']!r} op={req['op']!r}"
         )
     payload = request_payload(req)
-    new_valid_from = payload["after"]["valid_from"]
+    after = payload["after"]
+    kind = change_kind(req["scope"], req["op"], after)
+    if kind is None:
+        raise ValueError(f"不支持的变更组合：scope={req['scope']!r} after 键 {sorted(after)}")
     target_id = req["target_id"]
 
     # 🔴 校验日程属于 req.org_id（跨组织/已删除的日程绝不 UPDATE）。
@@ -337,15 +517,47 @@ def apply_change(conn: sqlite3.Connection, req: sqlite3.Row) -> dict:
     if row is None:
         raise ValueError(f"日程 {target_id!r} 不存在或不属于组织 {req['org_id']!r}")
 
-    conn.execute(
-        "UPDATE schedule_periodic SET valid_from = ? WHERE schedule_id = ?",
-        (new_valid_from, target_id),
-    )
+    if kind == "valid_from":
+        conn.execute(
+            "UPDATE schedule_periodic SET valid_from = ? WHERE schedule_id = ?",
+            (after["valid_from"], target_id),
+        )
+    elif kind == "cancel_once":
+        # 走 b9.create(commit=False)：例外必须与「改状态 + 记事件」在同一事务里，
+        # 否则失败回滚时例外已经落库 → 用户看到 409 但数据已改（半写入）。
+        from . import b9_kernels as B9
+
+        exception_id = B9.create(
+            conn, req["org_id"], target_id, after["date"], "cancel",
+            None, "审批通过：取消本次", commit=False,
+        )
+        return {"date": after["date"], "exception_id": exception_id, "mode": "cancel"}
+    elif kind == "teacher_id":
+        # 🔴 不走 schedules._write_links：它按「新建」语义整组重写并 commit，
+        #    这里只需要换 teacher 一行，且**不能 commit**（审批事务原子性）。
+        conn.execute(
+            "DELETE FROM schedule_participants WHERE schedule_id = ? AND role = 'teacher'",
+            (target_id,),
+        )
+        conn.execute(
+            "INSERT INTO schedule_participants (schedule_id, object_id, role)"
+            " VALUES (?, ?, 'teacher')",
+            (target_id, after["teacher_id"]),
+        )
+    else:  # slot_bitmap
+        conn.execute(
+            "UPDATE schedule_periodic SET slot_bitmap = ? WHERE schedule_id = ?",
+            (after["slot_bitmap"], target_id),
+        )
     # 落库后 SELECT after（供审计与答辩演示）。
     row = conn.execute(
-        "SELECT valid_from FROM schedule_periodic WHERE schedule_id = ?", (target_id,)
+        "SELECT valid_from, slot_bitmap FROM schedule_periodic WHERE schedule_id = ?",
+        (target_id,),
     ).fetchone()
-    return {"valid_from": row["valid_from"] if row else None}
+    return {
+        "valid_from": row["valid_from"] if row else None,
+        "slot_bitmap": row["slot_bitmap"] if row else None,
+    }
 
 
 def record_event(

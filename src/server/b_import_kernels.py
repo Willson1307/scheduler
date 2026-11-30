@@ -706,6 +706,7 @@ def run_import(
     encoding: str,
     dry_run: bool,
     today: date,
+    line_offset: int = 0,
 ):
     """完整导入流程。返回 200 dict 或 (400, dict)（错误全在 errors 数组里）。
 
@@ -740,6 +741,9 @@ def run_import(
         "next_hint": hint,
     }
     if errors:
+        # B1：把出错行原样导出，老师改完存回去就能重导（行号按 line_offset 换成原文件口径）
+        base["errors_csv"] = C.build_errors_csv(header, kept_rows, errors, line_offset)
+        base["errors_filename"] = C.errors_filename("课表导入-错误行")
         return 400, base  # 🔴 任一行错 → 一条都不写（全量回滚的入口在源头）
 
     if dry_run:
