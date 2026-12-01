@@ -602,6 +602,13 @@ def create_schedule(method, path, query, body, headers, context=None):
     if not targets:
         raise ApiError(400, "targets 至少要有一个对象（哪个班 / 哪个场地）")
 
+    # 卡 C：补课 = 一条**一次性活动** + 指向被补的原日程（不改表结构，只加一列）。
+    # 为什么补课必须是 once：补的是「某一天缺的那一节」，写成 periodic 会变成
+    # 「以后每周都补」，而它本来只是一次性的事实。
+    makeup_of = str(data.get("makeup_of") or "").strip() or None
+    if makeup_of and kind != "once":
+        raise ApiError(400, "补课必须是一次性活动（kind='once'）")
+
     user_id = context["user_id"]
     # 🔴 query 里的值可能是 list（?group=a&group=b），dict.get 直接取会拿到列表 →
     #    resolve_authorized_org 判成越权（实测报「无权访问该组织」）。用 K.parse_group 归一。
@@ -631,6 +638,15 @@ def create_schedule(method, path, query, body, headers, context=None):
                 break
         if level != "own":
             raise ApiError(403, "只有能改本组排课的人才能新建日程")
+
+        if makeup_of:
+            src = conn.execute(
+                "SELECT id, org_id FROM schedules WHERE id = ?", (makeup_of,)
+            ).fetchone()
+            if src is None:
+                raise ApiError(404, f"被补的原日程不存在：{makeup_of}")
+            if src["org_id"] != org_id:
+                raise ApiError(403, "不能补别的组织的课")
 
         spec = NewSchedule(
             title=title,
@@ -680,12 +696,19 @@ def create_schedule(method, path, query, body, headers, context=None):
             start_at = f"{day.isoformat()}T{start_time}"
             end_at = f"{day.isoformat()}T{end_time}"
             sid = create_once(conn, spec, start_at=start_at, end_at=end_at)
+            if makeup_of:
+                # 只写这一列，不改 create_once（领域层单函数 ≤30 行 / 单独 PR 的规矩）
+                conn.execute(
+                    "UPDATE schedules SET makeup_of = ? WHERE id = ?", (makeup_of, sid)
+                )
+                conn.commit()
 
         # 🔴 不返回冲突数：org 级 scan 与界面上「当前组」的口径不同（实测 45 vs 23），
         #    两个数字同时出现会让人以为系统算错。建完让前端刷新周视图与冲突列表，
         #    撞没撞由界面自己显示。
         return 201, {"id": sid, "kind": kind,
-                     "date": day.isoformat(), "periods": periods}
+                     "date": day.isoformat(), "periods": periods,
+                     "makeup_of": makeup_of}
     finally:
         conn.close()
 

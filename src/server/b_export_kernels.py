@@ -83,10 +83,14 @@ def collect_rows(
     if not grouped:
         return []
 
-    titles = {
-        r["id"]: r["title"]
-        for r in conn.execute("SELECT id, title FROM schedules WHERE org_id = ?", (org_id,)).fetchall()
-    }
+    # 补课标记（卡 C）：`makeup_of` 非空 = 这条是补课。
+    # 老师拿到表要能一眼分清正课与补课 —— 只在 CSV 里加一列会破坏既定表头
+    # （CSV_HEADER 冻结），所以标在「课程」列的文字里。
+    title_rows = conn.execute(
+        "SELECT id, title, makeup_of FROM schedules WHERE org_id = ?", (org_id,)
+    ).fetchall()
+    titles = {r["id"]: r["title"] for r in title_rows}
+    is_makeup = {r["id"]: bool(r["makeup_of"]) for r in title_rows}
     all_ids: set[str] = set()
     for b in grouped.values():
         all_ids |= b["targets"] | b["teachers"] | b["rooms"]
@@ -114,6 +118,8 @@ def collect_rows(
         teacher = "、".join(sorted(names.get(t, t) for t in bucket["teachers"]))
         room = "、".join(sorted(names.get(r, r) for r in bucket["rooms"]))
         title = titles.get(schedule_id, "")
+        if is_makeup.get(schedule_id):
+            title = f"{title}（补课）"
         for target in targets:
             # 按班导出时，班级列统一写**被请求的那个班**：一份班表里出现「A-1组」
             # 会让 Excel 既不能按班排序也不能透视（与 B3「一行一个班」同一条理由）。

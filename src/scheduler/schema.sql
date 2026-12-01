@@ -133,6 +133,9 @@ CREATE TABLE IF NOT EXISTS schedules (
     org_id     TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     kind       TEXT NOT NULL CHECK (kind IN ('periodic', 'once')),
     title      TEXT NOT NULL,
+    -- 卡 C：这条是「补课」——指向被补的原日程 id（NULL = 正常课/活动）。
+    -- 只追加（R7.3）；旧库由 config.ensure_schedule_columns 用 PRAGMA 探测补列。
+    makeup_of  TEXT,
     created_by TEXT REFERENCES objects(id),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
