@@ -117,8 +117,21 @@ def capture(conn: sqlite3.Connection, org_id: str) -> dict:
                 "end_at": r["end_at"],
             }
         )
+    # 对象不可用导致的挪课（卡 B）写的是 schedule_exceptions（一次性改期），
+    # 不在上面两张表里。快照必须记下**当时已存在的例外 id**，
+    # 撤销时把「之后新增的」删掉 —— 否则「撤销本次消解」会留下一堆挪课，
+    # 第二天老师发现课还在别处，而界面说已撤销。
+    exceptions = [
+        r["id"]
+        for r in conn.execute(
+            "SELECT e.id AS id FROM schedule_exceptions e"
+            " WHERE e.org_id = ? ORDER BY e.id",
+            (org_id,),
+        ).fetchall()
+    ]
     return {
         "schedules": schedules,
+        "exceptions": exceptions,
         "captured_at": datetime.now().isoformat(timespec="seconds"),
     }
 
@@ -213,6 +226,22 @@ def list_recent(conn: sqlite3.Connection, org_id: str, limit: int = LIST_LIMIT) 
 # ---------------------------------------------------------------------------
 
 
+def _restore_exceptions(conn: sqlite3.Connection, payload: dict) -> int:
+    """删掉快照之后新增的 schedule_exceptions（不可用挪课留下的那些）。
+
+    `payload` 里没有 `exceptions` 键（旧快照）→ 什么都不做并返回 0：
+    老快照当初就没记，替它猜会误删用户后来手工做的调整。
+    """
+    if "exceptions" not in payload:
+        return 0
+    keep = set(payload.get("exceptions") or [])
+    rows = conn.execute("SELECT id FROM schedule_exceptions").fetchall()
+    doomed = [r["id"] for r in rows if r["id"] not in keep]
+    for eid in doomed:
+        conn.execute("DELETE FROM schedule_exceptions WHERE id = ?", (eid,))
+    return len(doomed)
+
+
 def _restore(conn: sqlite3.Connection, payload: dict) -> tuple[int, int]:
     """按 payload 逐字段回写。返回 (实际回写行数, 目标行已不存在的条数)。
 
@@ -239,6 +268,9 @@ def _restore(conn: sqlite3.Connection, payload: dict) -> tuple[int, int]:
             restored += 1
         else:
             missing += 1
+    removed = _restore_exceptions(conn, payload)
+    if removed:
+        restored += removed
     conn.commit()
     return restored, missing
 

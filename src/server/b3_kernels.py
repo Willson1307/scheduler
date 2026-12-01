@@ -429,12 +429,40 @@ def conflict_payload(
             hint = _scope_hint(item, closure, sched_objs)
             if hint is not None:
                 item["scope_hint"] = hint
+
+    # 对象不可用（教师请假 / 教室维修）也算冲突：这里在**服务端层**把「不可用 × 已有占用」
+    # 求交后并进同一个清单，条目带 reason="unavailable"。
+    # ⛔ 不改 occupancy.py：占用语义有两条读取路径（展开 / 硬冲突），
+    #    只改一处就是 R7.2 明令 revert 的形态，那属单独立项的破坏性变更。
+    from . import b_unavailability_kernels as U
+
+    U.ensure_unavailability_tables(conn)
+    # 组口径下可见的对象 = 闭包 ∪ 在该组上有 group_roles 的账号。
+    # 🔴 少了后一半，教师请假永远看不见 —— 教师不挂 object_edges（P0-1 铁律），
+    #    他的 object_id 不在任何组的闭包里（与 C2 可见集合、D1b 本组范围同源，
+    #    见 docs/06 §9）。
+    scope_objects = None
+    if group_id:
+        scope_objects = set(closure)
+        for r in conn.execute(
+            "SELECT DISTINCT u.object_id AS oid FROM group_roles gr"
+            " JOIN users u ON u.id = gr.user_id WHERE gr.group_id = ?",
+            (group_id,),
+        ).fetchall():
+            scope_objects.add(r["oid"])
+    unavail_items = U.conflict_items(
+        conn, org_id, date_from, date_to, objects=scope_objects,
+    )
+
     payload = {
-        "count": len(items),
-        "raw_count": raw_count,
+        "count": len(items) + len(unavail_items),
+        "raw_count": raw_count + len(unavail_items),
         "window": window_payload(cfg),
-        "items": items,
+        "items": items + unavail_items,
     }
+    if unavail_items:
+        # 只在真有的时候附，干净数据响应逐字不变（既有契约测试冻结了键集）
+        payload["unavailable_count"] = len(unavail_items)
     if group_id:
         # 只在**收窄口径**下附标记：不传 group 的响应必须与改动前逐字一致
         # （test_server_api.test_payload_shape 冻结了那四个键，不能顺手改契约）。
