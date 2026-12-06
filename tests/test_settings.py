@@ -262,9 +262,10 @@ class SettingsApiTest(_HttpCase):
             ({"daily_limit": True}, "bool 不是整数"),
             ({"daily_limit": "7"}, "字符串不自动转型"),
             ({"avoid_last_period": "true"}, "布尔不接受字符串"),
-            ({"weights": {"a": -1}}, "权重负数"),
-            ({"weights": {"a": 1e9}}, "权重超上限"),
+            ({"weights": {"morning": -1}}, "权重负数"),
+            ({"weights": {"morning": 1e9}}, "权重超上限"),
             ({"weights": [1, 2]}, "权重必须是对象"),
+            ({"weights": {"moring": 2}}, "权重名拼错（必须报错，不能静默不生效）"),
             ({"nope": 1}, "未知键"),
             # 🔴 混合批：daily_limit 合法、第二个键非法 → 整批 400，daily_limit 不得落库
             ({"daily_limit": 7, "nope": 1}, "整批原子性"),
@@ -501,7 +502,7 @@ class SettingsKernelTest(unittest.TestCase):
             ("avoid_last_period", False, "false", False),
             ("prefer_continuous", True, "true", True),
             ("weights", {}, "{}", {}),
-            ("weights", {"a": 1}, '{"a": 1.0}', {"a": 1.0}),
+            ("weights", {"morning": 1}, '{"morning": 1.0}', {"morning": 1.0}),
         ]
         for key, value, text, back in cases:
             with self.subTest(f"{key}={value!r}"):

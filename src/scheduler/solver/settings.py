@@ -53,12 +53,24 @@ DESCRIPTIONS: dict[str, str] = {
     "daily_limit": "同一教师/班级单日课时上限（1..%d 的整数）" % MAX_PERIODS_PER_DAY,
     "avoid_last_period": "是否避开末节（true / false）",
     "prefer_continuous": "是否偏好连堂（true / false）",
-    "weights": "软约束权重（JSON 对象，值为 0..%g 的数字）" % 1000.0,
+    "weights": "软约束权重（JSON 对象；键限于 daily_limit / avoid_last_period / "
+    "prefer_continuous / morning，值为 0..%g 的数字）" % 1000.0,
 }
 
 #: 权重单项上限。不设上限的浮点数会让一个键的权重压死其余三项
 #: （代价是相加比较的，1e9 的权重等于把别的约束全关掉）。
 WEIGHT_MAX = 1000.0
+
+#: `weights` 里**允许的权重名**。必须与 `constraints.soft_cost()` 里
+#: `ctx.w("…")` 实际读的键逐一对应 —— 写错一个字母（`moring`）不会报错，
+#: 只会让那份权重**永远不生效**，正是本项目最贵的静默失效形态。
+#: ⚠️ 新增软约束时这里必须同批加，否则新权重写不进去（会 400，比静默好）。
+WEIGHT_KEYS: frozenset[str] = frozenset({
+    "daily_limit",        # constraints.py:150
+    "avoid_last_period",  # constraints.py:158
+    "prefer_continuous",  # constraints.py:166
+    "morning",            # constraints.py:171
+})
 
 #: 布尔值在库里的规范文本。只认这四种写法，其余一律 raise。
 _TRUE_TEXTS = frozenset({"true", "1", "yes", "on"})
@@ -123,9 +135,11 @@ def _as_bool(raw, key: str) -> bool:
 
 
 def _as_weights(raw, key: str) -> dict[str, float]:
-    """权重：JSON 对象；键非空字符串，值为有限数字且 0 ≤ w ≤ WEIGHT_MAX。
+    """权重：JSON 对象；键必须是 `WEIGHT_KEYS` 里的名字，值为有限数字且 0 ≤ w ≤ WEIGHT_MAX。
 
     空对象合法（= 全部用 1.0），与改造前 `weights={}` 等价。
+    ⛔ 不认识的权重名一律 raise，不静默丢弃：拼错的权重名不生效，
+       表现是「配了权重但排课结果没变」，查起来极难。
     """
     if not isinstance(raw, dict):
         raise SettingsError(f"{key} 必须是对象（键为权重名，值为数字），收到 {raw!r}")
@@ -133,6 +147,10 @@ def _as_weights(raw, key: str) -> dict[str, float]:
     for k, v in raw.items():
         if not isinstance(k, str) or not k.strip():
             raise SettingsError(f"{key} 的键必须是非空字符串，收到 {k!r}")
+        if k not in WEIGHT_KEYS:
+            raise SettingsError(
+                f"不认识的权重名：{k!r}（可用：{'、'.join(sorted(WEIGHT_KEYS))}）"
+            )
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             raise SettingsError(f"{key}.{k} 必须是数字，收到 {v!r}")
         fv = float(v)
@@ -240,6 +258,7 @@ __all__ = [
     "DEFAULTS",
     "DESCRIPTIONS",
     "SPEC",
+    "WEIGHT_KEYS",
     "WEIGHT_MAX",
     "SettingsError",
     "ensure_table",

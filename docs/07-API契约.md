@@ -1133,7 +1133,7 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | `daily_limit` | 整数 | `1..16`（`slots.MAX_PERIODS_PER_DAY`） | `6` | 同一教师/班级单日课时上限（软约束） |
 | `avoid_last_period` | 布尔 | `true` / `false` | `true` | 避开末节（当天启用的最大节次） |
 | `prefer_continuous` | 布尔 | `true` / `false` | `true` | 偏好连堂（负代价） |
-| `weights` | 对象 | 键为非空字符串，值为 `0..1000` 的有限数字 | `{}` | 软约束权重；空对象 = 全部按 `1.0` |
+| `weights` | 对象 | 键限于 `daily_limit` / `avoid_last_period` / `prefer_continuous` / `morning`；值为 `0..1000` 的有限数字 | `{}` | 软约束权重；空对象 = 全部按 `1.0` |
 
 **五条硬口径**：
 
@@ -1146,6 +1146,7 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 5 | 键顺序无关、重复 PUT 幂等（`ON CONFLICT(org_id,key) DO UPDATE`） | 同一 `(org, key)` 恒一行 |
 
 - `daily_limit` 的 `1..16` 上界取 `slots.MAX_PERIODS_PER_DAY`（位序定宽 16），⛔ 不按「当前作息几节」写死。
+- `weights` 的键名必须是 `constraints.soft_cost()` 里 `ctx.w("…")` 实际读的四个名字之一：拼错的键名（如 `moring`）一律 **400**，⛔ 不静默丢弃 —— 静默丢弃的表现是「配了权重但排课结果没变」，极难排查。
 - 类型严格：`"7"`（字符串）、`true`（当整数用）、`7.5` 一律 **400**，不做隐式转换。
 - 库里的值若被直连 sqlite 改成非法值，**读路径也会 raise**（→ 500 并带原因），不静默用默认值跑出另一套结果。
 
