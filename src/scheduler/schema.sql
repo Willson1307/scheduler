@@ -493,3 +493,41 @@ CREATE TABLE IF NOT EXISTS announcements (
     updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (org_id)
 );
+
+-- ===========================================================================
+-- 配置层 §1b（docs/00 §1b、docs/14 §10）：组织级键值配置
+--
+-- 业务口径：求解器有四项「换所学校就不一样」的软约束参数，写死在
+--   `constraints.SolverContext` 的 dataclass 默认值里就等于把**本校认知**
+--   当成了普适规则（docs/14 §9.1 记的正是这一条）。本表把它们落为数据：
+--     daily_limit        同一教师/班级单日课时上限（软约束）
+--     avoid_last_period  主科不排末节
+--     prefer_continuous  偏好连堂
+--     weights            软约束权重（JSON 对象，空对象 = 全部用 1.0）
+--
+-- 🔴 空表 = 全部取默认值（6 / true / true / {}）。
+--   这是本卡的核心不变量：**不写配置行时，求解结果与改造前逐字一致**。
+--   默认值只有一处定义：`scheduler/solver/settings.py:DEFAULTS`；
+--   本表**不存默认值行**（存了就等于把默认值复制两份，改一处必漂移）。
+--
+-- 🔴 为什么 value 用 TEXT 而不是 INTEGER/REAL 三列：
+--   四项类型不同（int / bool / bool / JSON），三列要么加一堆 NULL，
+--   要么每加一项就 ALTER 一次（R7.3 只准追加，但每次追加都是破坏性变更）。
+--   类型与值域校验放在 `settings.from_text()`，**读路径也校验** ——
+--   直改库写进非法值时，求解器当场报错而不是静默用默认值跑出另一套结果。
+--
+-- 🔴 为什么 `key` 不做 CHECK 枚举：白名单在 `settings.SPEC` 里，
+--   SQLite 改 CHECK 要重建表（R7.3 禁止）；两处写白名单必漂移。
+--   写入路径的闸门在 `b_settings_kernels`，读路径只认自己认识的键。
+--
+-- 旧库兜底（第 12 处静默失效防线）：ensure_database 只在库文件缺失时 seed，
+-- 已存在的 data/demo.db、data/trial.db 与线上库不会自动补表 →
+-- `scheduler.solver.settings.ensure_table()` 查 sqlite_master，缺则 init_db
+-- （与 b_announcement_kernels.ensure_announcements 同范式）。
+-- ===========================================================================
+CREATE TABLE IF NOT EXISTS org_settings (
+    org_id      TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    key         TEXT NOT NULL,                  -- 白名单键，见 settings.SPEC
+    value       TEXT NOT NULL,                  -- 规范化文本：'7' / 'true' / '{"morning":2.0}'
+    PRIMARY KEY (org_id, key)                   -- 每组织每键恒一行（upsert 冲突目标）
+);

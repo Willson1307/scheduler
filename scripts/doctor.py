@@ -137,6 +137,11 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/unavailability"),
     ("POST", "/api/unavailability"),
     ("DELETE", "/api/unavailability"),
+    # 求解器软约束参数配置（卡 feat/solver-soft-params）：两个方法都要登记 ——
+    # 只登记 GET 的话，api_settings.py 整个没合进 main 时 PUT 那条照样查不出缺失
+    # （B4 的 /api/resolve 事故；PUT 与 GET 同路径，最容易漏）。
+    ("GET", "/api/settings"),
+    ("PUT", "/api/settings"),
 })
 
 CHECKS: list[tuple[str, bool, str]] = []  # (名称, 是否通过, 说明)
