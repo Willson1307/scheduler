@@ -122,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
                 demo_note = "WARN --demo：库中无 terms 行，无法定位学期第 1 周，today 保持系统日期（建议先跑 scripts/reset_demo.py）"
             else:
                 d0, _, n_conflicts = win
-                cfg = replace(cfg, today=d0 + timedelta(days=1))
+                cfg = replace(cfg, today=d0 + timedelta(days=1), today_pinned=True)
                 demo_note = (
                     f"INFO --demo：today 已固定到学期第 1 周（{cfg.today.isoformat()}），"
                     f"当前窗口 = {win[0].isoformat()} ~ {win[1].isoformat()}，本窗口冲突 {n_conflicts} 处"
