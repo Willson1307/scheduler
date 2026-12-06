@@ -1074,6 +1074,92 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 周视图 / 详情 | 无需改动：它是一条普通 `once` 日程，按原有链路显示 |
 | 响应 | `201 {id, kind, date, periods, makeup_of}`（新增 `makeup_of`，非破坏性） |
 
+## 24. GET | PUT /api/settings（2026-12-06，卡 feat/solver-soft-params）
+
+> 求解器的四项软约束参数原本写死在 `constraints.SolverContext` 的 dataclass 默认值里
+> （`daily_limit=6` / `avoid_last_period=True` / `prefer_continuous=True` / `weights={}`）——
+> 等于把「本校每天 6 节、主科不排末节」当成普适规则。换所学校就错，而且**错得静默**
+> （结果照样出，只是不符合那所学校的习惯）。本接口把它们落为组织级配置
+> （`org_settings`，docs/00 §1b、docs/14 §10）。
+> **纯新增接口，不改 §1–§23 的任何字段与行为。**
+> 🔴 路由**精确匹配、无 path 参数**（`http_api.py:129`）。
+
+| 项 | 内容 |
+|---|---|
+| 权限 | **READ** = 登录即可（`view` 档）｜**WRITE** = `own` 档（「修改组」），不足 **403** |
+| 作用域 | **组织级**：配置只对本组织生效；跨组织的 `group` → 403 |
+| 当前组 | `group` 缺省 = 用户默认组（同 §4 口径）。多组织管理员建议**显式传 group** |
+| 未登录 | **401** `{"error":{"code":"unauthorized","message":"未登录或令牌无效"}}` |
+| 生效时机 | **下一次消解**（读时取库，无缓存、无需重启） |
+
+### 24.1 GET /api/settings?group=
+
+| 项 | 内容 |
+|---|---|
+| 请求 | `group`（可选，query） |
+| 响应 200 | `{"ok":true,"settings":{…四项…},"configured":["daily_limit",…]}` |
+| 403 | `group` 越权（`B3.resolve_authorized_org`） |
+
+```json
+{"ok": true,
+ "settings": {"daily_limit": 6, "avoid_last_period": true,
+              "prefer_continuous": true, "weights": {}},
+ "configured": []}
+```
+
+**三条口径（写死，不得自改）**：
+
+| # | 口径 | 理由 |
+|---|---|---|
+| 1 | 没有配置行 → **返回默认值**（HTTP 200），⛔ 不是 404、不是 `null`、不是空对象 | 「用默认值」是正常状态，不是错误；404 会被前端当成接口失败 |
+| 2 | 四项**恒全给**，不因「只配了一项」就少给三个 | 前端拿到的永远是完整参数集，不必自己补默认值（补一份默认值就是第二个事实源） |
+| 3 | `configured` 列出**本组织显式配过**的键（按字母序） | 便于排查「我改了怎么没生效」：`configured` 里没有 = 没写进去 |
+
+⛔ 不返回 `org_id`：作用域由请求的 `group` 决定，前端不该拿 `org_id` 去跨组（与 §13 同口径）。
+
+### 24.2 PUT /api/settings
+
+| 项 | 内容 |
+|---|---|
+| 请求体 | `{"group":"obj_x"（可选）, "settings":{"daily_limit":7, …}}` |
+| 响应 200 | `{"ok":true,"updated":["daily_limit"],"settings":{…四项全量…},"configured":[…]}` |
+| 400 | `settings` 缺失/非对象/空对象；未知键；值越界或类型不对；JSON 不合法 |
+| 403 | 档位不足（教师天花板 = `propose`）或 `group` 越权 |
+
+**四个键的白名单与值域（唯一实现：`scheduler/solver/settings.py`）**：
+
+| 键 | 类型 | 取值范围 | 缺省 | 含义 |
+|---|---|---|---|---|
+| `daily_limit` | 整数 | `1..16`（`slots.MAX_PERIODS_PER_DAY`） | `6` | 同一教师/班级单日课时上限（软约束） |
+| `avoid_last_period` | 布尔 | `true` / `false` | `true` | 避开末节（当天启用的最大节次） |
+| `prefer_continuous` | 布尔 | `true` / `false` | `true` | 偏好连堂（负代价） |
+| `weights` | 对象 | 键为非空字符串，值为 `0..1000` 的有限数字 | `{}` | 软约束权重；空对象 = 全部按 `1.0` |
+
+**五条硬口径**：
+
+| # | 口径 | 理由 |
+|---|---|---|
+| 1 | **部分更新**：只写传进来的键，未传的键保持原值 | 改一项不该把另外三项悄悄清回默认值 |
+| 2 | **整批原子**：任意一个键非法 → 整批 400，**一个字节都不落库** | 否则「四项改对三项、第四项失败」会留下半套配置，而调用方只看到 400 以为全没生效 |
+| 3 | **非法值一律 400，禁止静默回退** | 静默回退 = 「配置写了却没生效」，比报错危险得多（本项目最贵的 bug 类型） |
+| 4 | **不存默认值行** | 默认值只有 `settings.DEFAULTS` 一处定义；存一份进库等于复制两份，改一处必漂移 |
+| 5 | 键顺序无关、重复 PUT 幂等（`ON CONFLICT(org_id,key) DO UPDATE`） | 同一 `(org, key)` 恒一行 |
+
+- `daily_limit` 的 `1..16` 上界取 `slots.MAX_PERIODS_PER_DAY`（位序定宽 16），⛔ 不按「当前作息几节」写死。
+- 类型严格：`"7"`（字符串）、`true`（当整数用）、`7.5` 一律 **400**，不做隐式转换。
+- 库里的值若被直连 sqlite 改成非法值，**读路径也会 raise**（→ 500 并带原因），不静默用默认值跑出另一套结果。
+
+### 24.3 与求解器的关系
+
+| 项 | 内容 |
+|---|---|
+| 读点 | 唯一构造点 `m2.build_context()`（全仓库只有这一处 `SolverContext(...)`） |
+| 空表等价性 | 没有配置行时四项等于 dataclass 默认值 → **求解结果与改造前逐字一致**（`scripts/demo_cli.py` 输出 md5 相同，见交付报告） |
+| 不做 | 不改 `occupancy.py` 占用语义、不改 `expand_periodic` / `hard_violations`；不做权重学习（`docs/00 §5` 的「权重学习为在建」口径不变） |
+| 审计 | 本卡**未**接入 `ops_events`（docs/14 §10.3 第 3 条「必须留痕」留待后续卡） |
+
+---
+
 ## 变更记录
 
 | 日期 | 变更 | 谁改的 |
@@ -1100,3 +1186,4 @@ N = **3**（MVP）。少于 3 看不出选择，多于 3 决策瘫痪。
 | 2026-11-30 | **§16.1a 走班/分层（班内分组）+ §18 按班导出含全部下级**（卡 A1）：classes 的「上级」可写本文件更靠前的班 → 三层嵌套（年级→班→分组）；students「班级」可填分组名；判定引擎**零改动**（分组是不同对象，走班同节 0 冲突；全班课与走班课同节仍报冲突）；导出按班时范围 = 该班全部下级、班级列写班名。纯追加 | 队长（AI 辅助） |
 | 2026-11-30 | **新增 §22 对象不可用时段**（卡 B）：`GET/POST/DELETE /api/unavailability`（当天位掩码 / `periods` 别名、直接生效、审计写 `ops_events`）；冲突侧并入 `reason="unavailable"` 条目（不改 occupancy.py，无记录时零开销）；消解侧只挪与该对象相关的日程（同日换节次 / 跨天撤原+补一次）；改到不可用时段一律 409。纯追加 | 队长（AI 辅助） |
 | 2026-11-30 | **新增 §23 补课**（卡 C）：`schedules.makeup_of`（ADD COLUMN + PRAGMA 迁移）+ `POST /api/schedules` 可选 `makeup_of`；补课必须是一次性活动；冲突自然生效；导出「课程」列加「（补课）」标记（不加列，表头冻结）。纯追加 | 队长（AI 辅助） |
+| 2026-12-06 | **新增 §24 求解器软约束参数配置**（卡 feat/solver-soft-params）：`org_settings(org_id,key,value)` + `GET|PUT /api/settings`；四项键（`daily_limit` 1..16 / 两个布尔 / `weights` JSON）白名单 + 值域，非法一律 400 且整批不落库；部分更新、空表 = 默认值（6/true/true/{}）→ 求解结果与改造前逐字一致；读点在唯一构造点 `m2.build_context()`。纯追加，§1–§23 未改；同批给 doctor 白名单补登记两条路由 | 队长（AI 辅助） |

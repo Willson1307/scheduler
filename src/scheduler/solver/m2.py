@@ -41,6 +41,7 @@ from ..occupancy import (
 )
 from ..slots import SlotConfig, bit, decode_mask, hex_to_mask, load_slot_config, popcount
 from .constraints import SolverContext, hard_violations, load_objects, soft_cost
+from .settings import load as load_soft_params
 
 
 @dataclass
@@ -157,10 +158,19 @@ def build_context(
     *,
     cfg: SlotConfig | None = None,
 ) -> SolverContext:
+    # 四项软约束参数按组织从 org_settings 取；缺行取默认值（6/True/True/{}），
+    # 与 SolverContext 的 dataclass 默认值逐字一致 —— 空表时结果与改造前相同。
+    # 🔴 校验在 settings.from_text() 里，非法值 raise 而不回退默认值：
+    #    「配置写了却没生效」比「配置写错当场报错」危险得多。
+    soft = load_soft_params(conn, org_id)
     return SolverContext(
         cfg=cfg or load_slot_config(conn, org_id),
         objects=load_objects(conn, org_id),
         occupancy=occupancy_map(entries),
+        daily_limit=soft["daily_limit"],
+        avoid_last_period=soft["avoid_last_period"],
+        prefer_continuous=soft["prefer_continuous"],
+        weights=soft["weights"],
     )
 
 
