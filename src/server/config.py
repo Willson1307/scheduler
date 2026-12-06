@@ -24,7 +24,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".."))
@@ -190,10 +190,31 @@ class ServerConfig:
     version: str = APP_VERSION
     release_date: str = RELEASE_DATE
     seed_if_missing: bool = True  # 库文件不存在时自动初始化演示数据
+    #: 🔴 2026-12-06（卡 fix/today-follows-clock）：today 是否**钉死**。
+    #:
+    #:   True（默认）—— 进程内不跟随系统日期。这是**向后兼容的默认**：
+    #:            直接 `ServerConfig(today=…)` 构造的场景（单测、演示脚本）语义不变。
+    #:   False      —— 生产路径：`load_config()` 在**没有**显式 `--today` /
+    #:            `SCHEDULER_TODAY` 时把它设成 False，`get_current_config()`
+    #:            每次取用都会对齐系统日期。
+    #:
+    #: 为什么必须有这个开关：2026-12-06 线上实测 `server_date=2026-12-06` ——
+    #: 时钟瞬间错乱时服务正好启动，`today` 被冻结成非法日期；即使时钟恢复，
+    #: 不重启也永远不改。补这一个开关即可同时满足「生产跟表走、演示可复现」。
+    today_pinned: bool = True
     #: 演示模式（docs/17 §1 事故一加固）：True 时 run_server 把 today 固定到
     #: 学期第 1 周（读库 terms.start_date），避免消解窗口随系统日期漂移、
     #: 现场扫不到冲突还不报错。
     demo: bool = False
+
+
+def _system_today() -> date:
+    """系统日期。单独一层是为了可测：测试注入这个函数即可模拟「跨天」。
+
+    ⛔ 不要在各业务模块里直接调 `date.today()`（AGENTS：一律读 cfg.today），
+       否则「未钉死时跟随系统日期」这一条就管不住那些调用点。
+    """
+    return date.today()
 
 
 def _parse_today(value: str) -> date:
@@ -262,6 +283,7 @@ def load_config(argv: list[str] | None = None) -> ServerConfig:
         today=today,
         web_root=os.path.abspath(web_root),
         seed_if_missing=not no_seed,
+        today_pinned=bool(today_raw),
         demo=demo,
     )
 
@@ -279,8 +301,25 @@ def set_current_config(cfg: ServerConfig) -> None:
 
 
 def get_current_config() -> ServerConfig:
+    """取当前配置。**未钉死 today 时跟随系统日期**（2026-12-06 修）。
+
+    常驻服务不能把「今天」停在启动那天：2026-12-06 线上实测时钟瞬间错乱，
+    服务正好在那时启动，`server_date` 被冻结成 `2026-12-06`；时钟恢复后
+    不重启也永远不改，且不报任何错 —— 用户只会看到错误的周。
+
+    钉死条件（`today_pinned=True`）：显式 `--today` / `SCHEDULER_TODAY`，或 `--demo`。
+    那些场景要的是**可复现**，不能跟着系统日期走。
+    """
+    global _current
     if _current is None:
         raise RuntimeError("服务端配置尚未初始化（run_server 启动时会调用 set_current_config）")
+    if _current.today_pinned:
+        return _current
+    today = _system_today()
+    if _current.today != today:
+        # 只换 today，其余字段（db_path 等）原样保留；用 replace 而不是就地改，
+        # 因为 ServerConfig 是 frozen dataclass，且避免多线程读到半改状态。
+        _current = replace(_current, today=today)
     return _current
 
 
