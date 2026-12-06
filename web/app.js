@@ -2476,6 +2476,29 @@ function bindEvents() {
   // 一句话改课（POST /api/nl → /api/slots → 提议改期）。⛔ 与「问一下」是两套逻辑，别合并
   const nlBtn = $('nlBtn');
   if (nlBtn) nlBtn.addEventListener('click', function () { nlRun(); });
+  // 2026-12-06：识别结果可修正 —— 改完对象/日期/节次后按这个重算候选。
+  // ⛔ 只重查空位，不提交任何变更；仍走「点候选 → 提议 → 审批」。
+  const nlReapply = $('nlReapply');
+  if (nlReapply) {
+    nlReapply.addEventListener('click', function () {
+      const sel = $('nlObj');
+      const p = {
+        object_id: sel ? sel.value : '',
+        object_name: (sel && sel.selectedOptions && sel.selectedOptions.length)
+          ? sel.selectedOptions[0].textContent : '',
+        date: $('nlDate') ? $('nlDate').value : '',
+        period: parseInt($('nlPeriod') ? $('nlPeriod').value : '1', 10) || 1,
+      };
+      if (!p.object_id || !p.date) {
+        showBanner($('nlErr'), '对象和日期都要有，才能查空位。');
+        return;
+      }
+      showBanner($('nlErr'), null);
+      nlQuery(p).catch(function (e) {
+        showBanner($('nlErr'), '重算失败：' + (e && e.message ? e.message : e));
+      });
+    });
+  }
   const nlText = $('nlText');
   if (nlText) {
     nlText.addEventListener('keydown', function (ev) {
@@ -5070,6 +5093,45 @@ function addDaysIso(iso, n) {
 }
 
 /** 一句话解析 → 求解器候选。所有异常都兜在这里，不冒泡到全局。 */
+/** 按识别（或修正）后的参数查求解器候选并渲染。nlRun 与「按这个重算」共用。 */
+async function nlQuery(p) {
+  const box = $('nlCands');
+  if (!box) return;
+  clear(box);
+  box.appendChild(el('span', { cls: 'nl-tip', text: '求解中…' }));
+  const slots = await apiGet('/api/slots', withGroup({
+    target: str(p, 'object_id', ''),
+    from: str(p, 'date', ''),
+    to: addDaysIso(str(p, 'date', ''), 4),
+    duration: '1',
+    limit: '6',
+  }));
+  renderNlCands(slots, p);
+}
+
+/** 把识别结果填进可修正控件。对象下拉与「查看对象」同源（state.objects），
+ *  ⛔ 不另打接口；⛔ 不写死对象名。 */
+function nlFillEdit(p) {
+  const edit = $('nlEdit'), sel = $('nlObj');
+  if (!edit || !sel) return;
+  clear(sel);
+  const list = Array.isArray(state.objects) ? state.objects : [];
+  list.forEach(function (o) {
+    const opt = el('option', { text: str(o, 'name', '') });
+    opt.value = str(o, 'id', '');
+    sel.appendChild(opt);
+  });
+  sel.value = str(p, 'object_id', '');
+  const d = $('nlDate');
+  if (d) d.value = str(p, 'date', '');
+  const n = $('nlPeriod');
+  if (n) {
+    const per = intOrNull(p, 'period');
+    n.value = String(per === null ? 1 : per);
+  }
+  edit.hidden = false;
+}
+
 /** 解析失败时给可点击的正确句式：带当前查看对象名，点一下就重试。
  *  🔴 只用库内真实对象名（取自「查看对象」下拉），⛔ 不编名字。
  *     本地解析只认「对象名 + 周几 + 第几节」（b_nl_kernels.parse_local），
@@ -5118,23 +5180,14 @@ async function nlRun() {
       return;
     }
     const p = (r && typeof r.params === 'object' && r.params) ? r.params : {};
-    $('nlRule').textContent = '识别为：' + str(r, 'display', '');
+    $('nlRule').textContent = '识别为：' + str(r, 'display', '') + '（不对可在下面改）';
     // 🔴 来源如实标注：本地规则解析 ≠ 模型解析，不能都说成 AI
     $('nlSrc').textContent = str(r, 'source', '') === 'model'
       ? '模型解析' : '本地规则解析（这台机器未启用模型）';
     panel.hidden = false;
 
-    const box = $('nlCands');
-    clear(box);
-    box.appendChild(el('span', { cls: 'nl-tip', text: '求解中…' }));
-    const slots = await apiGet('/api/slots', withGroup({
-      target: str(p, 'object_id', ''),
-      from: str(p, 'date', ''),
-      to: addDaysIso(str(p, 'date', ''), 4),
-      duration: '1',
-      limit: '6',
-    }));
-    renderNlCands(slots, p);
+    nlFillEdit(p);
+    await nlQuery(p);
   } catch (e) {
     panel.hidden = true;
     showBanner(err, '解析失败：' + (e && e.message ? e.message : e));

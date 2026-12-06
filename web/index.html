@@ -441,6 +441,24 @@
   .nl-bar input::placeholder { color: #9aa7b8; }
   .nl-bar button { white-space: nowrap; }
 
+  /* 识别结果可修正（2026-12-06）：一行紧凑控件，窄屏自动换行 */
+  .nl-edit {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    margin: 6px 0 2px;
+  }
+  .nl-edit label {
+    display: flex; align-items: center; gap: 4px;
+    font-size: var(--fs-xs); color: var(--c-text-dim);
+  }
+  .nl-edit select,
+  .nl-edit input {
+    font: inherit; padding: 4px 6px;
+    border: 1px solid var(--c-border-st); border-radius: var(--radius);
+    background: var(--c-surface); color: var(--c-text);
+  }
+  .nl-edit input[type="date"] { width: 9.8em; }
+  .nl-edit input[type="number"] { width: 5em; }
+
   .nl-panel {
     margin: 4px 0 10px; padding: 10px 12px;
     border: 1px solid var(--c-border-st); border-left: 3px solid var(--c-primary);
@@ -2031,6 +2049,16 @@
       <div class="nl-head">
         <span id="nlRule" class="nl-rule"></span>
         <span id="nlSrc" class="nl-src"></span>
+      </div>
+      <!-- 2026-12-06：识别结果可修正。模型可能给出「合法但错」的槽位
+           （把「周三下午」解成「周一第 1 节」，validated 照样 true），
+           与其让老师重输整句，不如把识别出的对象/日期/节次摆出来改。
+           对象下拉与「查看对象」同源（state.objects），⛔ 不另打接口。 -->
+      <div class="nl-edit" id="nlEdit" hidden>
+        <label for="nlObj">对象 <select id="nlObj"></select></label>
+        <label for="nlDate">日期 <input type="date" id="nlDate"></label>
+        <label for="nlPeriod">第几节 <input type="number" id="nlPeriod" min="1" max="16" step="1"></label>
+        <button id="nlReapply" class="secondary" type="button">按这个重算</button>
       </div>
       <div id="nlCands" class="nl-cands"></div>
       <p class="note">位置由求解器按当天作息与占用算出；点一个再确认，才走审批。</p>
