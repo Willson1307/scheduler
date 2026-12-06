@@ -269,7 +269,7 @@ def load_config(argv: list[str] | None = None) -> ServerConfig:
     db_path = args.db or env.get("SCHEDULER_DB") or os.path.join(repo_root(), "data", DEFAULT_DB_NAME)
 
     today_raw = args.today or env.get("SCHEDULER_TODAY")
-    today = _parse_today(today_raw) if today_raw else date.today()
+    today = _parse_today(today_raw) if today_raw else _system_today()
 
     web_root = args.web or env.get("SCHEDULER_WEB") or os.path.join(repo_root(), "web")
 
