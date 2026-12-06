@@ -1790,6 +1790,9 @@ const state = {
   groupLevels: {},      // group_id -> /api/groups 的 level（有效档位，含继承与天花板）
   annEditor: null,      // 公告编辑弹层句柄（null = 未打开）
   annSaving: false,     // 保存 / 停用互斥，防连点
+  // 2026-12-06：页面打开那天（/api/health 的 server_date）。跨天检测用：
+  // 后端 today 已改为跟随系统日期，但页面常开不会自己重拉 —— 靠这个值比对后自动 loadAll。
+  bootDate: '',
   annPreviewTimer: 0,   // 实时预览防抖定时器
 };
 
@@ -2607,10 +2610,36 @@ function mountBrandIcon() {
  *   退出按钮与跨标签监听还没生效）→ mock 直接取数 →
  *   有持久化记录就恢复（中性态「正在恢复…」→ loadAll）→ 否则画未登录。
  */
+/** 跨天自动刷新（2026-12-06）。
+ *
+ *  背景：后端已改成「未钉死时 today 跟随系统日期」，但页面常开时 `state.days` 还是
+ *  打开那天拉的；第二天老师看到的是旧周，而且界面不报错（本项目的典型静默失效）。
+ *  做法：打开时记一次 `/api/health` 的 `server_date`，之后每 5 分钟比一次；
+ *  变了就 `loadAll()` 重拉本周。⛔ 只重拉只读数据，不写任何表。
+ */
+function startDayRolloverWatch() {
+  function readDate() {
+    return fetch('/api/health', { headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; });
+  }
+  readDate().then(function (d) { if (d && d.server_date) state.bootDate = d.server_date; });
+  window.setInterval(function () {
+    if (!state.token) return;   /* 未登录没有「本周」可刷 */
+    readDate().then(function (d) {
+      if (!d || !d.server_date || !state.bootDate) return;
+      if (d.server_date === state.bootDate) return;
+      state.bootDate = d.server_date;
+      loadAll();
+    });
+  }, 5 * 60 * 1000);
+}
+
 function boot() {
   mountBrandIcon();
   mountFeatureTips();   // F-12：六个功能区块标题各挂一个ⓘ（只依赖 DOM，不依赖登录态）
   state.sessionId = newSessionId();   // F5：每次打开页面生成一个会话串（埋点时长统计用）
+  startDayRolloverWatch();            // 2026-12-06：跨天自动重拉本周（后端 today 跟随系统日期）
   // runQn7：首屏状态条初始态（未登录＝黄 Badge，不显示任何数字）
   setStatus('unauth', '登录后显示本周冲突数');
   const tag = $('srcTag');
@@ -3363,6 +3392,18 @@ async function loadRequests() {
         ? ('共 ' + items.length + ' 条' + (pending ? ' · 待审批 ' + pending : ''))
         : '暂无变更请求',
       pending ? 'warn' : '');
+    // 2026-12-06：审批 tab 也要有角标 —— 冲突有 tabConfBadge，审批没有的话，
+    // 管理员登录后看不到「有几条在等我批」，只能主动点进去翻。
+    const tabBadge = $('tabApproveBadge');
+    if (tabBadge) {
+      if (pending > 0) {
+        tabBadge.textContent = String(pending);
+        tabBadge.hidden = false;
+      } else {
+        tabBadge.textContent = '';
+        tabBadge.hidden = true;
+      }
+    }
     return true;
   } catch (e) {
     // 401 已由 handle401 清场（屏已清空、登录栏已弹）→ 不再补一条「加载失败」红字
@@ -5035,7 +5076,17 @@ async function refreshWeekAndConflicts() {
       const suffix = (groups !== null && groups !== cnt.n && cnt.unit.indexOf('处') >= 0)
         ? '（' + groups + ' 组）'
         : '';
-      setStatus('ok', '本周 ', cnt.n, cnt.unit + suffix);
+      // 🔴 2026-12-06：0 处必须说清「是哪个窗口内扫到 0」。
+      //    否则会被读成「本周没问题」——而项目最忌讳的静默语义正是「扫不到 ≠ 没冲突」：
+      //    跨周之后库里的活动过期、窗口里本来就空，界面照样绿着。
+      let tail = cnt.unit + suffix;
+      if (cnt.n === 0) {
+        const w = (out.conflicts && out.conflicts.window) || {};
+        tail += (w.from && w.to)
+          ? '，' + w.from + ' ~ ' + w.to + ' 这个窗口内没扫到'
+          : '（接口没给窗口，无法确认扫的范围）';
+      }
+      setStatus('ok', '本周 ', cnt.n, tail);
     } else {
       setStatus('error', '冲突数没取到（接口未返回 count / raw_count）');
     }
@@ -5196,17 +5247,36 @@ async function nlRun() {
   }
 }
 
-/** 渲染求解器给出的候选位置（每个是一个按钮，点了才提议）。 */
+/** 渲染求解器给出的候选位置（每个是一个按钮，点了才提议）。
+ *  🔴 2026-12-06：识别/修正出来的「第几节」必须真的参与筛选 —— `/api/slots` 的契约里
+ *     只有 target/from/to/duration/limit，**没有 period 参数**，返回的是「任意节次的空位」。
+ *     不过滤的话，用户把「第 3 节」改成「第 5 节」会看到一模一样的列表（只有上方文案变），
+ *     等于骗人。这里在前端按 `periods` 过滤，不新增后端参数。
+ */
 function renderNlCands(body, p) {
   const box = $('nlCands');
   if (!box) return;
   clear(box);
-  const list = arr(body, 'candidates');
-  if (!list.length) {
+  const want = intOrNull(p, 'period');
+  const all = arr(body, 'candidates');
+  const list = (want === null) ? all : all.filter(function (c) {
+    return arr(c, 'periods').some(function (x) { return Number(x) === want; });
+  });
+  if (!all.length) {
     box.appendChild(el('span', { cls: 'nl-tip', text: '这几天没有别的空位了（求解器已按当天作息与占用算过）。' }));
     return;
   }
-  box.appendChild(el('span', { cls: 'nl-tip', text: '可行位置：' }));
+  if (!list.length) {
+    box.appendChild(el('span', {
+      cls: 'nl-tip',
+      text: '第 ' + want + ' 节这几天都没有空位；可以改上面的「第几节」或日期再试。',
+    }));
+    return;
+  }
+  box.appendChild(el('span', {
+    cls: 'nl-tip',
+    text: (want === null ? '可行位置：' : '第 ' + want + ' 节的可行位置：'),
+  }));
   list.forEach(function (c) {
     const periods = arr(c, 'periods');
     const per = periods.length ? periods[0] : '';

@@ -61,6 +61,10 @@ TS="$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="data.bak.$TS"
 log "备份服务器 data/ → $BACKUP_DIR"
 "${SSH[@]}" "cd '$REMOTE_ROOT' && cp -a data '$BACKUP_DIR'" || die "备份 data/ 失败，中止"
+# 2026-12-06：备份轮转 —— 只留最近 5 份。每份约 7M，之前没有任何清理，
+# 部署次数多了会把磁盘慢慢吃掉（.bak 目录本身也在 data/ 之外，不影响服务）。
+"${SSH[@]}" "cd '$REMOTE_ROOT' && ls -dt data.bak.* 2>/dev/null | tail -n +6 | xargs -r rm -rf" \
+  || log "WARN 旧备份清理失败（不阻断部署）"
 
 # ── 2. 同步代码（不含 .git / data）────────────────────────
 log "同步代码（tar over ssh）"
