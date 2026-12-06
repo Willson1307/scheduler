@@ -721,5 +721,103 @@ class TestCapsuleRegression(_EnvMixin, unittest.TestCase):
                                   f"开模型后 {question} → 缺「{phrase}」")
 
 
+# ---------------------------------------------------------------------------
+# 卡 fix/ai-intent-override：模型意图与关键词 strong 命中冲突 → 以关键词为准
+# ---------------------------------------------------------------------------
+
+class TestIntentOverrideOnModelMismatch(_EnvMixin, unittest.TestCase):
+    """🔴 2026-12-06 线上实测的静默失效：模型把「调课」判成「临时微调」。
+
+    问「我想把周三下午的课调开，怎么弄」时，关键词层判 `reschedule`（正确），
+    模型判 `temp_adjust`，而 `_ir_path` 先于关键词层执行、拿到结果就直接返回 →
+    答成「临时微调」的原文，且 `mode="llm"`、`degraded=false`，界面上看不出错。
+
+    修复：`_ir_path` 内加意图一致性闸，与 `match_intent()` 冲突时返回 None，
+    回退关键词层。⛔ 关键词未命中时不拦，模型解析能力保留。
+    """
+
+    QUESTION = "我想把周三下午的课调开，怎么弄"
+    GATE = {"objects": {"示例1班": 1}, "from": "2026-09-07",
+            "to": "2026-09-13", "periods": {}}
+
+    def setUp(self):
+        self._save_env()
+        os.environ["SCHEDULER_LLM_BASE"] = "https://llm.example.invalid/v4"
+        os.environ["SCHEDULER_LLM_KEY"] = "sk-xxxx"
+        K.reset_corpus_cache()
+        # 🔴 必须清 b_nl_kernels 的解析缓存：前一个用例用同一句话做过「模型判对」
+        #    的解析，缓存命中会绕过本类要验的一致性闸，测出来的 source 会是 model。
+        from server import b_nl_kernels as NL
+
+        NL.reset_cache()
+
+    def tearDown(self):
+        self._restore_env()
+        K.reset_corpus_cache()
+        from server import b_nl_kernels as NL
+
+        NL.reset_cache()
+
+    @staticmethod
+    def _facts(intent_id, slots):
+        for item in K.INTENTS:
+            if item["id"] == intent_id:
+                return {"text": item["answer"],
+                        "sources": [dict(s) for s in item["sources"]]}
+        return None
+
+    @staticmethod
+    def _model_rule(intent_id):
+        import json
+
+        def fake(system, user, timeout_s):
+            if "意图识别器" not in system:
+                return None  # 润色层不参与：本类只验入向解析
+            return json.dumps(
+                {"intent_id": intent_id, "slots": {"query": "howto"}, "reply": ""},
+                ensure_ascii=False,
+            )
+
+        return fake
+
+    def test_precondition_keyword_is_reschedule(self):
+        """前提：关键词层本来就判对了 —— 否则本卡的修复对象不成立。"""
+        intent = K.match_intent(self.QUESTION)
+        self.assertIsNotNone(intent)
+        self.assertEqual(intent["id"], "reschedule")
+
+    def test_wrong_model_intent_falls_back_to_keyword(self):
+        """模型判 temp_adjust（错）→ 必须答 reschedule，⛔ 不许答成「临时微调」。"""
+        got = K.answer(
+            self.QUESTION, complete=self._model_rule("temp_adjust"),
+            facts=self._facts, gate_ctx=dict(self.GATE),
+        )
+        self.assertEqual(got["rule"]["intent_id"], "reschedule")
+        self.assertEqual(got["rule"]["source"], "keyword")
+        self.assertIn("要改整周的固定课表", got["answer"])
+        self.assertNotIn("「临时微调」管的是", got["answer"])
+
+    def test_right_model_intent_keeps_ir(self):
+        """模型与关键词一致 → 仍走模型解析（source=model），闸门不误伤。"""
+        got = K.answer(
+            self.QUESTION, complete=self._model_rule("reschedule"),
+            facts=self._facts, gate_ctx=dict(self.GATE),
+        )
+        self.assertEqual(got["rule"]["intent_id"], "reschedule")
+        self.assertEqual(got["rule"]["source"], "model")
+
+    def test_keyword_miss_still_asks_model(self):
+        """关键词没命中（口语化说法）→ 仍询问模型，入向解析能力不被砍掉。"""
+        calls = []
+
+        def fake(system, user, timeout_s):
+            calls.append(system)
+            return None
+
+        K.answer("帮我看下这周排得乱不乱", complete=fake,
+                 facts=self._facts, gate_ctx=dict(self.GATE))
+        self.assertTrue(calls, "关键词未命中时不该跳过模型")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

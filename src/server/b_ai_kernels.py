@@ -1007,6 +1007,18 @@ def _ir_path(text: str, complete, facts_fn, gate_ctx: dict | None,
     if rule is None:
         return None
 
+    # 🔴 2026-12-06（卡 fix/ai-intent-override）：意图一致性闸。
+    #    线上实测：问「我想把周三下午的课调开，怎么弄」，
+    #    `match_intent()` 判 reschedule（正确），模型判 temp_adjust，
+    #    而本函数在关键词层之前执行、拿结果就直接返回 →
+    #    答成「临时微调」的原文，`mode="llm"`、`degraded=false`，界面上完全看不出错。
+    #    `strong` 词是 INTENTS 里定死的**判别性说法**（见该表口径），
+    #    与模型判定冲突时以它为准：宁可退回手册口径，也不把两件事答混。
+    #    ⛔ 关键词没命中（口语化 / 新问法）时不拦，仍由模型解析 —— 查库能力不受影响。
+    kw_intent = match_intent(text)
+    if kw_intent is not None and rule.get("intent_id") != kw_intent["id"]:
+        return None
+
     slots = dict(rule.get("slots") or {})
     if slots.get("object"):
         slots["object"] = X.untokenize(slots["object"], mapping)
