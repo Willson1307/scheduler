@@ -1584,10 +1584,23 @@ function renderResolveResult(body) {
     }));
   }
   if (after !== 0) {
-    box.appendChild(el('div', {
+    const warn = el('div', {
       cls: 'banner warn',
       text: '仍有 ' + after + ' 处未消解。请看上方终止态说明，或联系有改权限的人处理；系统不会假装已经解决。',
-    }));
+    });
+    // 2026-12-06：消解结果在课表页，冲突详情在「冲突」页 —— 给一个直达入口，
+    // 否则用户看到「仍有 N 处」却不知道去哪看。用模拟点击触发目录栏自己的切换，
+    // ⛔ 不在 app.js 里另写一套切页（会与 index.html 的内联实现漂移）。
+    const go = el('button', {
+      cls: 'secondary', text: '查看冲突 →', attrs: { type: 'button' },
+    });
+    go.addEventListener('click', function () {
+      const tab = document.querySelector('#topBar .tab[data-tab="conflict"]');
+      if (tab) tab.click();
+    });
+    warn.appendChild(document.createTextNode(' '));
+    warn.appendChild(go);
+    box.appendChild(warn);
   }
 
   /* ---- 闭环（卡 rvdL9a）：撤销本次消解 / 固化此版本 ----
@@ -2684,9 +2697,14 @@ function openAbout() {
   const dateVal = addRow('发布', '读取中…');
   addRow('团队', '王思勋（队长 · 后端）· 张晋嘉（后端）· 汤涵洋溢（前端）');
   // 2026-11-14：试用信息由全队共同发出，联系方式指向团队而非某一个人（微信保留）。
-  addRow('反馈', '时之交响开发团队 · 微信 wsx130307');
+  addRow('反馈', '王思勋 · QQ 1150464780');
   addRow('数据', '页面为脱敏的试用数据，不含任何真实学生信息');
   box.appendChild(list);
+
+  // 2026-12-06：实现原理与技术说明从课表页脚注搬进「关于」——它属于这里，
+  // 不是课表页的边角。用 <template> 克隆，⛔ 不拼 innerHTML（AGENTS §8）。
+  const tpl = $('techNotesTpl');
+  if (tpl && tpl.content) box.appendChild(tpl.content.cloneNode(true));
 
   const btnRow = el('div', { cls: 'field' });
   const closeBtn = el('button', { cls: 'primary block', text: '关闭', attrs: { type: 'button' } });
@@ -5052,6 +5070,30 @@ function addDaysIso(iso, n) {
 }
 
 /** 一句话解析 → 求解器候选。所有异常都兜在这里，不冒泡到全局。 */
+/** 解析失败时给可点击的正确句式：带当前查看对象名，点一下就重试。
+ *  🔴 只用库内真实对象名（取自「查看对象」下拉），⛔ 不编名字。
+ *     本地解析只认「对象名 + 周几 + 第几节」（b_nl_kernels.parse_local），
+ *     说「我们班」「下午」这类模糊指代必然失败 —— 与其让老师反复试，
+ *     不如直接把能过的句式摆出来。 */
+function renderNlExamples(host) {
+  if (!host) return;
+  const sel = $('objSel');
+  if (!sel || !sel.selectedOptions || !sel.selectedOptions.length) return;
+  // 下拉项文案形如「示例1班 · 组」——只取第一个「·」之前，别把「组」带进句子
+  const name = String(sel.selectedOptions[0].textContent || '').split('·')[0].trim();
+  if (!name) return;
+  const tails = ['周三第 1 节的课想换个时间', '周一第 2 节的课想改到周三', '周五第 3 节想取消'];
+  tails.forEach(function (tail) {
+    const b = el('button', { cls: 'nl-cand', text: name + tail, attrs: { type: 'button' } });
+    b.addEventListener('click', function () {
+      const inp = $('nlText');
+      if (inp) inp.value = name + tail;
+      nlRun();
+    });
+    host.appendChild(b);
+  });
+}
+
 async function nlRun() {
   const inp = $('nlText'), btn = $('nlBtn'), err = $('nlErr'), panel = $('nlPanel');
   if (!inp || !btn || !err || !panel) return;
@@ -5071,7 +5113,8 @@ async function nlRun() {
     if (!r || !r.intent || r.validated !== true) {
       panel.hidden = true;
       showBanner(err, '没听懂：' + ((r && r.reason) || '这句话里找不到「哪个班 / 周几 / 第几节」') +
-        '。换个说法试试，例如「高一(1)班周三第 1 节」。');
+        '。可以照下面任一句改：');
+      renderNlExamples(err);
       return;
     }
     const p = (r && typeof r.params === 'object' && r.params) ? r.params : {};
